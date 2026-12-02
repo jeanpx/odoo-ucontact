@@ -44,21 +44,21 @@ function monitorOutputTextarea() {
 
 function setupOutputListener(output) {
   let lastVal = output.value;
-  
+
   ['input', 'change', 'propertychange', 'DOMNodeInserted', 'DOMCharacterDataModified'].forEach(evt => {
     output.addEventListener(evt, () => checkOutput(output));
   });
-  
+
   const obs = new MutationObserver(() => checkOutput(output));
   obs.observe(output, { attributes: true, childList: true, subtree: true, characterData: true });
-  
+
   setInterval(() => {
     if (output.value !== lastVal) {
       lastVal = output.value;
       checkOutput(output);
     }
   }, 500);
-  
+
   checkOutput(output);
 }
 
@@ -144,7 +144,7 @@ function handleIncomingCall(number, rawData) {
       showNotFoundPopup(number, rect);
     }
     // El background reutiliza el resultado en caché para el badge, el log y la notificación
-    chrome.runtime.sendMessage({ action: 'handleIncomingCall', number, extraData: rawData }).catch(() => {});
+    chrome.runtime.sendMessage({ action: 'handleIncomingCall', number, extraData: rawData }).catch(() => { });
   });
 }
 
@@ -208,10 +208,9 @@ function showCustomerPopup(contacts, number, anchorRect) {
 
   const headerOf = (contact) => {
     const docType = Array.isArray(contact.l10n_latam_identification_type_id) ? contact.l10n_latam_identification_type_id[1] : 'DNI';
-    const phone = contact.mobile || contact.phone || '';
-    const meta = [contact.vat ? `${docType} ${contact.vat}` : '', phone].filter(Boolean);
     return `<div style="font-size:15px;font-weight:600;">${escapeHtml(contact.name)}</div>
-      ${meta.length ? `<div style="font-size:12px;color:#5f6368;margin-top:2px;">${meta.map(escapeHtml).join(' · ')}</div>` : ''}
+      ${contact.vat ? `<div style="font-size:12px;color:#5f6368;margin-top:2px;">${escapeHtml(`${docType} ${contact.vat}`)}</div>` : ''}
+      ${formatPhonesHtml(contact)}
       ${Array.isArray(contact.commercial_partner_id) && contact.commercial_partner_id[0] !== contact.id
         ? `<div style="font-size:12px;color:#5f6368;margin-top:2px;">Cliente: <b>${escapeHtml(contact.commercial_partner_id[1])}</b></div>` : ''}`;
   };
@@ -219,6 +218,7 @@ function showCustomerPopup(contacts, number, anchorRect) {
   const invoiceCard = (inv) => {
     const st = invoiceStatus(inv.payment_state);
     const lines = inv.lines || [];
+    const terms = htmlToText(inv.narration);
     const s = inv.sub || {};
     const subId = s.subscriptionId || s.orderId;
     const subModel = s.subscriptionId ? 'sale.subscription' : 'sale.order';
@@ -229,6 +229,7 @@ function showCustomerPopup(contacts, number, anchorRect) {
         <span style="font-weight:700;">S/ ${Number(inv.amount_total || 0).toFixed(2)}</span>
       </div>
       ${lines.map(l => `<div style="color:#5f6368;font-size:12px;margin:4px 0 0 16px;">${escapeHtml(l)}</div>`).join('')}
+      ${terms ? `<div style="color:#1967d2;font-size:11px;font-weight:500;margin:4px 0 0 16px;">${escapeHtml(terms)}</div>` : ''}
     </div>`;
   };
 
@@ -263,6 +264,10 @@ function showCustomerPopup(contacts, number, anchorRect) {
       <div style="display:grid;${cols}font-size:12px;padding-top:6px;">
         ${cell(sub.subOrder)}${cell(sub.code)}${cell(sub.state)}${cell(`S/ ${owed.toFixed(2)}`, '#d93025')}
       </div>
+      ${sub.address ? `<div style="margin-top:8px;background:#f8f9fb;border:1px solid #e3e6eb;border-radius:10px;padding:8px 12px;">
+        <div style="font-size:10px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.3px;margin-bottom:2px;">Dirección</div>
+        <div style="font-size:12px;color:#202124;">${escapeHtml(sub.address)}</div>
+      </div>` : ''}
       ${invoices.map(invoiceCard).join('')}
       <div style="margin-top:8px;background:#f8f9fb;border:1px solid #e3e6eb;border-radius:10px;padding:8px 12px;font-size:12px;">
         ${details.map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:10px;padding:2px 0;">
@@ -277,8 +282,10 @@ function showCustomerPopup(contacts, number, anchorRect) {
     const addresses = serviceAddresses(contact);
     const totalDebt = contact._debt ? Number(contact._debt.totalDebt || 0) : 0;
     const invoices = contact._lastInvoices || [];
+    const groups = invoices.length ? groupInvoices(invoices) : [];
+    const hasSubAddresses = groups.some(g => g.sub && g.sub.address);
     return `
-      ${addresses.length ? `
+      ${addresses.length && !hasSubAddresses ? `
         <div style="padding:10px 0;border-top:1px solid #f1f3f4;">
           <div style="${label}">${addresses.length > 1 ? `Direcciones (${addresses.length})` : 'Dirección'}</div>
           ${addresses.map(a => `<div>${escapeHtml(a)}</div>`).join('')}
@@ -289,7 +296,7 @@ function showCustomerPopup(contacts, number, anchorRect) {
         const partial = totalDebt > 0 && ((contact._debt && contact._debt.invoices) || []).some(i => i.payment_state === 'partial');
         const c = totalDebt <= 0 ? { line: '#1e8e3e', bg: '#e6f4ea', text: '#1e8e3e', tag: '' }
           : partial ? { line: '#f29900', bg: '#fef7e0', text: '#b06000', tag: 'Parcial' }
-          : { line: '#d93025', bg: '#fce8e6', text: '#d93025', tag: '' };
+            : { line: '#d93025', bg: '#fce8e6', text: '#d93025', tag: '' };
         return `<div style="margin:10px 0;padding:10px 12px;border:2px solid ${c.line};background:${c.bg};border-radius:10px;display:flex;justify-content:space-between;align-items:center;">
           <div style="${label}margin:0;color:${c.text};">Deuda${c.tag ? ` · ${c.tag}` : ''}</div>
           <span style="font-size:16px;font-weight:700;color:${c.text};">S/ ${totalDebt.toFixed(2)}</span>
@@ -298,9 +305,9 @@ function showCustomerPopup(contacts, number, anchorRect) {
 
       <div style="padding-top:10px;border-top:1px solid #f1f3f4;">
         <div style="${label}">Facturas pendientes</div>
-        ${invoices.length
-          ? groupInvoices(invoices).map(subscriptionCard).join('')
-          : `<div style="font-size:12px;color:${contact._invoicesError ? '#d93025' : '#9aa0a6'};padding-bottom:6px;">${contact._invoicesError ? 'No se pudieron cargar las facturas: ' + escapeHtml(contact._invoicesError) : 'Sin facturas pendientes'}</div>`}
+        ${groups.length
+        ? groups.map(subscriptionCard).join('')
+        : `<div style="font-size:12px;color:${contact._invoicesError ? '#d93025' : '#9aa0a6'};padding-bottom:6px;">${contact._invoicesError ? 'No se pudieron cargar las facturas: ' + escapeHtml(contact._invoicesError) : 'Sin facturas pendientes'}</div>`}
       </div>`;
   };
 
@@ -385,11 +392,11 @@ function contactListPopup(contacts, number, shownCount) {
   `;
   const rows = contacts.map((c, i) => {
     const docType = Array.isArray(c.l10n_latam_identification_type_id) ? c.l10n_latam_identification_type_id[1] : 'DNI';
-    const meta = [c.vat ? `${docType} ${c.vat}` : '', c.mobile || c.phone || ''].filter(Boolean);
     const tags = [i < shownCount ? 'En pantalla' : '', c._hasInvoices ? 'Con facturas' : ''].filter(Boolean);
     return `<div data-partner-id="${c.id}" title="Abrir contacto en Odoo" style="background:#f8f9fb;border:1px solid #e3e6eb;border-radius:10px;padding:8px 10px;margin-bottom:6px;cursor:pointer;transition:background .15s;">
       <div style="font-weight:700;">${escapeHtml(c.name || '')}</div>
-      ${meta.length ? `<div style="font-size:12px;color:#5f6368;">${meta.map(escapeHtml).join(' · ')}</div>` : ''}
+      ${c.vat ? `<div style="font-size:12px;color:#5f6368;">${escapeHtml(`${docType} ${c.vat}`)}</div>` : ''}
+      ${formatPhonesHtml(c)}
       ${tags.length ? `<div style="margin-top:4px;display:flex;gap:4px;">${tags.map(t => `<span style="font-size:10px;padding:1px 6px;border-radius:8px;background:${t === 'En pantalla' ? '#e8f0fe;color:#1967d2' : '#e6f4ea;color:#1e8e3e'};">${t}</span>`).join('')}</div>` : ''}
     </div>`;
   }).join('');
@@ -416,24 +423,42 @@ function contactListPopup(contacts, number, shownCount) {
   return popup;
 }
 
-function makePopupDraggable(popup) {
-  const header = popup.querySelector('.ucontact-popup-header');
+function makePopupDraggable(popup, headerSelector = '.ucontact-popup-header', closeSelector = '.ucontact-popup-close') {
+  const header = popup.querySelector(headerSelector);
+  if (!header) return;
   let isDragging = false, dragStartX, dragStartY, origX, origY;
+  const pad = 8;
   header.addEventListener('mousedown', (e) => {
-    if (e.target.closest('.ucontact-popup-close')) return;
+    if (e.target.closest(closeSelector)) return;
     isDragging = true;
     const rect = popup.getBoundingClientRect();
     origX = rect.left; origY = rect.top;
     dragStartX = e.clientX; dragStartY = e.clientY;
+    popup.style.transition = 'none';
     popup.style.animation = 'none';
     e.preventDefault();
   });
-  document.addEventListener('mousemove', (e) => {
+  const onMouseMove = (e) => {
     if (!isDragging) return;
-    popup.style.left = (origX + (e.clientX - dragStartX)) + 'px';
-    popup.style.top = (origY + (e.clientY - dragStartY)) + 'px';
-  });
-  document.addEventListener('mouseup', () => { isDragging = false; });
+    const rawLeft = origX + (e.clientX - dragStartX);
+    const rawTop = origY + (e.clientY - dragStartY);
+    const maxLeft = Math.max(pad, window.innerWidth - popup.offsetWidth - pad);
+    const headerHeight = Math.max(header.offsetHeight || 48, 48);
+    const maxTop = Math.max(pad, window.innerHeight - headerHeight - pad);
+    popup.style.left = Math.min(Math.max(pad, rawLeft), maxLeft) + 'px';
+    popup.style.top = Math.min(Math.max(pad, rawTop), maxTop) + 'px';
+  };
+  const onMouseUp = () => {
+    if (!isDragging) return;
+    isDragging = false;
+    popup.style.transition = '';
+  };
+  document.addEventListener('mousemove', onMouseMove);
+  document.addEventListener('mouseup', onMouseUp);
+  popup._cleanupDrag = () => {
+    document.removeEventListener('mousemove', onMouseMove);
+    document.removeEventListener('mouseup', onMouseUp);
+  };
 }
 
 function positionPopup(popup, anchorRect) {
@@ -462,6 +487,7 @@ function positionPopup(popup, anchorRect) {
 function removePopup(popup) {
   if (!popup || !popup.parentNode) return;
   if (popup._autoTimeout) clearTimeout(popup._autoTimeout);
+  if (popup._cleanupDrag) popup._cleanupDrag();
   popup.remove();
   const idx = activePopups.indexOf(popup);
   if (idx >= 0) activePopups.splice(idx, 1);
@@ -515,26 +541,7 @@ function showNotFoundPopup(number, anchorRect) {
     removePopup(popup);
   });
 
-  const header = popup.querySelector('#ucontact-popup-header');
-  if (header) {
-    let isDragging = false, dragStartX, dragStartY, origX, origY;
-    header.addEventListener('mousedown', (e) => {
-      if (e.target.closest('#ucontact-popup-close')) return;
-      isDragging = true;
-      const rect = popup.getBoundingClientRect();
-      origX = rect.left; origY = rect.top;
-      dragStartX = e.clientX; dragStartY = e.clientY;
-      popup.style.transition = 'none';
-      popup.style.animation = 'none';
-      e.preventDefault();
-    });
-    document.addEventListener('mousemove', (e) => {
-      if (!isDragging) return;
-      popup.style.left = (origX + (e.clientX - dragStartX)) + 'px';
-      popup.style.top = (origY + (e.clientY - dragStartY)) + 'px';
-    });
-    document.addEventListener('mouseup', () => { isDragging = false; popup.style.transition = ''; });
-  }
+  makePopupDraggable(popup, '#ucontact-popup-header', '#ucontact-popup-close');
 
   document.body.appendChild(popup);
   positionPopupSimple(popup, null);
@@ -585,7 +592,28 @@ function positionPopupSimple(popup, anchorRect) {
 }
 
 function broadcastToPopup(msg) {
-  chrome.runtime.sendMessage(msg).catch(() => {});
+  chrome.runtime.sendMessage(msg).catch(() => { });
+}
+
+function formatPhonesHtml(contact) {
+  const phones = [contact.phone, contact.mobile].map(v => String(v || '').trim()).filter(Boolean);
+  if (!phones.length) return '';
+  const baseStyle = 'display:inline-block;font-size:12px;padding:2px 8px;border-radius:6px;line-height:1.4;word-break:break-word;';
+  const lines = phones.map(p => {
+    const hasLetters = /\p{L}/u.test(p);
+    const style = hasLetters
+      ? `${baseStyle}color:#d93025;background:#fce8e6;border:1px solid #d93025;font-weight:600;`
+      : `${baseStyle}color:#5f6368;background:#f8f9fb;border:1px solid #d2d6dc;`;
+    return `<div><span style="${style}">${escapeHtml(p)}</span></div>`;
+  });
+  return `<div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">${lines.join('')}</div>`;
+}
+
+function htmlToText(html) {
+  if (!html || html === false) return '';
+  const spaced = String(html).replace(/<\/(?:p|div|li|tr)>|<br\s*\/?>/gi, ' ');
+  const doc = new DOMParser().parseFromString(spaced, 'text/html');
+  return (doc.body.textContent || '').replace(/\s+/g, ' ').trim();
 }
 
 function escapeHtml(text) {

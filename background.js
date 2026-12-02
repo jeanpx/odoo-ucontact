@@ -106,7 +106,7 @@ async function makeCall(destination) {
 async function hangUp() {
   const config = await getConfig();
   if (state.currentCallId) {
-    try { await apiRequest(config, '/Agents/HangupPhone', { callId: state.currentCallId }); } catch (e) {}
+    try { await apiRequest(config, '/Agents/HangupPhone', { callId: state.currentCallId }); } catch (e) { }
     const duration = state.callStartTime ? Math.round((Date.now() - state.callStartTime) / 1000) : 0;
     await addCallLogEntry({ type: 'outbound', direction: 'outbound', number: state.currentDestination, status: 'completed', callId: state.currentCallId, duration });
   }
@@ -355,12 +355,12 @@ async function fetchLastInvoices(config, session, partnerId) {
     const moveFields = await modelFields(config, 'account.move');
     // "Estado sus" de la factura (campo Studio): se detecta por su etiqueta
     const stateField = moveFields && Object.keys(moveFields).find(f => /^estado\s*sus/i.test(moveFields[f].string || ''));
-    const fields = ['name', 'invoice_date', 'invoice_date_due', 'amount_total', 'amount_residual', 'payment_state', 'invoice_line_ids', 'invoice_origin', 'x_studio_nro_suscripcion', stateField]
+    const fields = ['name', 'invoice_date', 'invoice_date_due', 'amount_total', 'amount_residual', 'payment_state', 'narration', 'invoice_line_ids', 'invoice_origin', 'x_studio_nro_suscripcion', stateField]
       .filter(f => f && (!moveFields || moveFields[f]));
     const data = await odooSearch(config, session, 'account.move',
       // Solo las que debe: sin pagar o con pago parcial
       [['commercial_partner_id', '=', partnerId], ['move_type', '=', 'out_invoice'], ['state', '=', 'posted'],
-       ['payment_state', 'not in', ['paid', 'in_payment', 'reversed']], ['amount_residual', '>', 0]],
+      ['payment_state', 'not in', ['paid', 'in_payment', 'reversed']], ['amount_residual', '>', 0]],
       fields, 10, 'invoice_date desc, id desc'
     );
     if (data.error) { console.error('[Odoo Last Invoices] Error:', data.error.message); return { error: data.error.message }; }
@@ -414,20 +414,28 @@ async function fetchLastInvoices(config, session, partnerId) {
 
 const m2oId = v => Array.isArray(v) ? v[0] : (v || null);
 
-// Sub order (x_studio_subs_order) está en el pedido de la suscripción, p. ej. "MEN/2645510" para el código 2645510
+function shippingAddress(ps, partnerId) {
+  if (!Array.isArray(ps) || (partnerId && ps[0] === partnerId)) return '';
+  return String(ps[1] || '').replace(/^[^,]+,\s*/, '').trim();
+}
+
+// Sub order (x_studio_subs_order) y dirección de entrega viven en el pedido de la suscripción (sale.order)
 async function fillSubOrderFromSaleOrder(config, invoices) {
   const soFields = await modelFields(config, 'sale.order');
-  if (!soFields?.x_studio_subs_order) { console.log('[Odoo Subscriptions] sale.order sin x_studio_subs_order (o sin acceso):', !!soFields); return; }
-  const pending = invoices.filter(inv => (!inv.sub.subOrder || !inv.sub.orderId) && (inv.sub.code || inv.invoice_origin));
+  if (!soFields || (!soFields.x_studio_subs_order && !soFields.partner_shipping_id)) {
+    console.log('[Odoo Subscriptions] sale.order sin x_studio_subs_order/partner_shipping_id (o sin acceso):', !!soFields);
+    return;
+  }
+  const pending = invoices.filter(inv => (!inv.sub.subOrder || !inv.sub.orderId || !inv.sub.address) && (inv.sub.code || inv.invoice_origin));
   if (!pending.length) return;
   const codes = [...new Set(pending.map(inv => String(inv.sub.code || '')).filter(Boolean))];
   const origins = [...new Set(pending.map(inv => inv.invoice_origin).filter(Boolean))];
   const leaves = [...codes.map(c => ['name', 'ilike', c]), ...(soFields.client_order_ref ? codes.map(c => ['client_order_ref', 'ilike', c]) : []), ...(origins.length ? [['name', 'in', origins]] : [])];
   if (!leaves.length) return;
   const domain = [...Array(leaves.length - 1).fill('|'), ...leaves];
-  const extra = soFields.client_order_ref ? ['client_order_ref'] : [];
+  const fields = ['name', 'x_studio_subs_order', 'client_order_ref', 'partner_shipping_id', 'partner_id'].filter(f => soFields[f]);
   console.log('[Odoo Subscriptions] Buscando sale.order para códigos', codes, 'orígenes', origins);
-  const data = await odooCall(config, 'sale.order', 'search_read', [domain], { fields: ['name', 'x_studio_subs_order', ...extra], limit: 50 });
+  const data = await odooCall(config, 'sale.order', 'search_read', [domain], { fields, limit: 50 });
   if (data.error) { console.log('[Odoo Subscriptions] Sub order search error:', data.error.message); return; }
   const byName = {};
   (data.result || []).forEach(o => { byName[o.name] = o; });
@@ -435,8 +443,10 @@ async function fillSubOrderFromSaleOrder(config, invoices) {
     || (data.result || []).find(o => inv.sub.code && [o.name, o.client_order_ref].some(n => n && String(n).includes(String(inv.sub.code))));
   pending.forEach(inv => {
     const o = find(inv);
-    if (o && !inv.sub.orderId) inv.sub.orderId = o.id;
-    if (o && o.x_studio_subs_order !== false && o.x_studio_subs_order != null) inv.sub.subOrder = String(o.x_studio_subs_order);
+    if (!o) return;
+    if (!inv.sub.orderId) inv.sub.orderId = o.id;
+    if (!inv.sub.subOrder && o.x_studio_subs_order !== false && o.x_studio_subs_order != null) inv.sub.subOrder = String(o.x_studio_subs_order);
+    if (!inv.sub.address) inv.sub.address = shippingAddress(o.partner_shipping_id, m2oId(o.partner_id));
   });
   console.log('[Odoo Subscriptions] Sub order desde sale.order:', (data.result || []).map(o => `${o.name}=${o.x_studio_subs_order}`));
 }
@@ -454,7 +464,7 @@ async function modelFields(config, model) {
 async function readSubscriptionRecords(config, model, ids) {
   const meta = await modelFields(config, model);
   if (!meta || !ids.length) return {};
-  const wanted = ['code', 'name', 'stage_id', 'close_reason_id', 'x_studio_subs_order', 'subscription_state', 'start_date', 'x_studio_fecha_suspension'].filter(f => meta[f]);
+  const wanted = ['code', 'name', 'stage_id', 'close_reason_id', 'x_studio_subs_order', 'subscription_state', 'start_date', 'x_studio_fecha_suspension', 'partner_shipping_id', 'partner_id'].filter(f => meta[f]);
   const data = await odooCall(config, model, 'read', [ids], { fields: wanted });
   const show = (f, v) => {
     if (v === false || v == null) return '';
@@ -472,7 +482,8 @@ async function readSubscriptionRecords(config, model, ids) {
       orderId: model === 'sale.order' ? r.id : null,
       subscriptionId: model === 'sale.subscription' ? r.id : null,
       startDate: r.start_date || '',
-      suspDate: r.x_studio_fecha_suspension || ''
+      suspDate: r.x_studio_fecha_suspension || '',
+      address: shippingAddress(r.partner_shipping_id, m2oId(r.partner_id))
     };
   });
   console.log('[Odoo Subscriptions]', model, 'valores leídos:', JSON.stringify(data.result || data.error));
@@ -513,16 +524,19 @@ async function attachSubscriptions(config, invoices, subIdsByMove, saleLinesByMo
   const subIds = [...new Set(Object.values(subIdByInv))];
   const subs = hasSubModel ? await readSubscriptionRecords(config, 'sale.subscription', subIds) : {};
 
-  // Sub order vive en sale.order: el pedido vinculado a la suscripción
+  // Sub order y dirección de entrega viven en sale.order: el pedido vinculado a la suscripción
   const soFields = await modelFields(config, 'sale.order');
   const solFields = await modelFields(config, 'sale.order.line');
-  if (soFields?.x_studio_subs_order && solFields?.subscription_id) {
+  if (solFields?.subscription_id && (soFields?.x_studio_subs_order || soFields?.partner_shipping_id)) {
+    const fields = ['x_studio_subs_order', 'partner_shipping_id', 'partner_id'].filter(f => soFields[f]);
     for (const id of subIds) {
-      if (!subs[id] || subs[id].subOrder) continue;
+      if (!subs[id] || (subs[id].subOrder && subs[id].address)) continue;
       const so = await odooCall(config, 'sale.order', 'search_read',
-        [[['order_line.subscription_id', '=', id], ['state', '!=', 'cancel']]], { fields: ['x_studio_subs_order'], limit: 1, order: 'id desc' });
-      const v = so.result?.[0]?.x_studio_subs_order;
-      if (v !== undefined && v !== false) subs[id].subOrder = String(v);
+        [[['order_line.subscription_id', '=', id], ['state', '!=', 'cancel']]], { fields, limit: 1, order: 'id desc' });
+      const r = so.result?.[0];
+      if (!r) continue;
+      if (!subs[id].subOrder && r.x_studio_subs_order !== undefined && r.x_studio_subs_order !== false) subs[id].subOrder = String(r.x_studio_subs_order);
+      if (!subs[id].address) subs[id].address = shippingAddress(r.partner_shipping_id, m2oId(r.partner_id));
     }
   }
 
@@ -742,7 +756,7 @@ function showPopupNotification(number, callerInfo) {
     contextMessage: lines.join(' · '),
     priority: 2,
     buttons: [{ title: 'Abrir en Odoo' }, { title: 'Ignorar' }]
-  }).catch(() => {});
+  }).catch(() => { });
 }
 
 chrome.notifications.onButtonClicked.addListener((id, idx) => {
@@ -766,9 +780,9 @@ function updateBadge() {
 }
 
 function broadcast(msg) {
-  chrome.runtime.sendMessage(msg).catch(() => {});
+  chrome.runtime.sendMessage(msg).catch(() => { });
   chrome.tabs.query({}, (tabs) => {
-    for (const t of tabs) chrome.tabs.sendMessage(t.id, msg).catch(() => {});
+    for (const t of tabs) chrome.tabs.sendMessage(t.id, msg).catch(() => { });
   });
 }
 

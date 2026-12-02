@@ -1,17 +1,20 @@
 <!DOCTYPE html>
 <html lang="es">
+
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Configuración - uContact + Odoo</title>
   <link rel="stylesheet" href="options.css">
 </head>
+
 <body>
   <div class="container">
     <header class="header">
       <div class="logo">
         <svg viewBox="0 0 24 24" width="28" height="28" fill="#009ddf">
-          <path d="M6.62 10.79a15.05 15.05 0 006.59 6.59l2.2-2.2a1 1 0 011.01-.24 11.36 11.36 0 003.58.57 1 1 0 011 1V20a1 1 0 01-1 1A17 17 0 013 4a1 1 0 011-1h3.5a1 1 0 011 1 11.36 11.36 0 00.57 3.58 1 1 0 01-.25 1.01l-2.2 2.2z"/>
+          <path
+            d="M6.62 10.79a15.05 15.05 0 006.59 6.59l2.2-2.2a1 1 0 011.01-.24 11.36 11.36 0 003.58.57 1 1 0 011 1V20a1 1 0 01-1 1A17 17 0 013 4a1 1 0 011-1h3.5a1 1 0 011 1 11.36 11.36 0 00.57 3.58 1 1 0 01-.25 1.01l-2.2 2.2z" />
         </svg>
       </div>
       <div>
@@ -74,63 +77,32 @@
             </div>
           </div>
         </div>
-
-        <div class="card">
-          <h2>Configuración de agente</h2>
-          <div class="field">
-            <label for="agentName">Nombre del agente</label>
-            <input type="text" id="agentName" placeholder="ej: agente01">
-          </div>
-          <div class="field">
-            <label for="agentPhone">Extensión / Teléfono del agente</label>
-            <input type="text" id="agentPhone" placeholder="ej: 101">
-          </div>
-          <div class="field">
-            <label for="callerId">Caller ID (número que se muestra al llamar)</label>
-            <input type="text" id="callerId" placeholder="ej: +525512345678">
-          </div>
-          <div class="row">
-            <div class="field flex">
-              <label for="tech">Tecnología</label>
-              <select id="tech">
-                <option value="SIP">SIP</option>
-                <option value="IAX">IAX</option>
-              </select>
-            </div>
-            <div class="field flex">
-              <label for="context">Contexto</label>
-              <input type="text" id="context" placeholder="default">
-            </div>
-            <div class="field flex">
-              <label for="outqueue">Cola saliente</label>
-              <input type="text" id="outqueue" placeholder="opcional">
-            </div>
-          </div>
-        </div>
       </div>
 
       <div id="tab-odoo" class="tab-content">
         <div class="card highlight-card">
           <h2>Conexión a Odoo</h2>
-          <p class="help">Configura tu Odoo para buscar contactos automáticamente al recibir llamadas o al escribir un número en uContact.</p>
+          <p class="help">Configura tu Odoo para buscar contactos automáticamente al recibir llamadas o al escribir un
+            número en uContact.</p>
 
           <div class="field">
             <label for="odooUrl">URL de tu Odoo</label>
-            <input type="url" id="odooUrl" placeholder="https://fiberpro.odoo.com" class="input-lg">
+            <input type="url" id="odooUrl" placeholder="URL de tu Odoo" class="input-lg">
           </div>
           <div class="field">
             <label for="odooDb">Base de datos</label>
-            <input type="text" id="odooDb" placeholder="samemotion-fiberpro-main-9486468">
+            <input type="text" id="odooDb" placeholder="Base de datos">
           </div>
 
           <div class="notice">
             <strong>Autenticación</strong>
-            <p>Usa tu usuario y contraseña de Odoo, o genera una <strong>API Key</strong> en Odoo → Ajustes → Usuarios → tu usuario → API Key.</p>
+            <p>Usa tu usuario y contraseña de Odoo, o genera una <strong>API Key</strong> en Odoo → Ajustes → Usuarios →
+              tu usuario → API Key.</p>
           </div>
 
           <div class="field">
             <label for="odooUsername">Usuario Odoo (email)</label>
-            <input type="text" id="odooUsername" placeholder="z.barreto@fiberpro.com.pe">
+            <input type="text" id="odooUsername" placeholder="email">
           </div>
           <div class="field">
             <label for="odooPassword">Contraseña</label>
@@ -145,7 +117,8 @@
               <input type="password" id="odooApiKey" placeholder="Tu API Key de Odoo">
               <button type="button" class="toggle-visibility" onclick="toggleVisibility('odooApiKey')">👁</button>
             </div>
-            <p class="help">Si pones API Key, se usa en lugar de la contraseña. Genérala en Odoo → Ajustes → Usuarios.</p>
+            <p class="help">Si pones API Key, se usa en lugar de la contraseña. Genérala en Odoo → Ajustes → Usuarios.
+            </p>
           </div>
 
           <div class="test-section">
@@ -202,9 +175,18 @@
         <div class="card">
           <h2>Información</h2>
           <table class="info-table">
-            <tr><td>Versión</td><td><strong id="extVersion">1.0.0</strong></td></tr>
-            <tr><td>Estado uContact</td><td><span id="extStatus" class="badge badge-pending">Verificando...</span></td></tr>
-            <tr><td>Estado Odoo</td><td><span id="odooStatus" class="badge badge-pending">No probado</span></td></tr>
+            <tr>
+              <td>Versión</td>
+              <td><strong id="extVersion">1.0.0</strong></td>
+            </tr>
+            <tr>
+              <td>Estado uContact</td>
+              <td><span id="extStatus" class="badge badge-pending">Verificando...</span></td>
+            </tr>
+            <tr>
+              <td>Estado Odoo</td>
+              <td><span id="odooStatus" class="badge badge-pending">No probado</span></td>
+            </tr>
           </table>
         </div>
       </div>
@@ -218,4 +200,5 @@
 
   <script src="options.js"></script>
 </body>
+
 </html>
