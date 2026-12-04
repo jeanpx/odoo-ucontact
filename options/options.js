@@ -107,6 +107,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('btnReset')?.addEventListener('click', resetConfig);
     document.getElementById('authMethod')?.addEventListener('change', toggleAuthFields);
+    document.querySelectorAll('.toggle-visibility[data-toggle-target]').forEach(btn => {
+      btn.addEventListener('click', () => toggleVisibility(btn.dataset.toggleTarget));
+    });
     document.getElementById('configForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const data = readForm();

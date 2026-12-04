@@ -233,36 +233,67 @@ function monitorSmsWhatsappModal() {
   document.addEventListener('change', handleInput, true);
 }
 
+function isInsideRightDrawer(el) {
+  let cur = el;
+  for (let i = 0; cur && cur !== document.body && i < 12; i++, cur = cur.parentElement) {
+    const st = window.getComputedStyle(cur);
+    if (st.position === 'fixed' || st.position === 'absolute') {
+      const r = cur.getBoundingClientRect();
+      if (r.right >= window.innerWidth - 16 && r.width >= 160 && r.width <= 420 && r.height >= 260) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function findActiveInboxChatMatch() {
   const composers = document.querySelectorAll('textarea, input[type="text"], input:not([type]), [contenteditable="true"]');
+  let composerEl = null;
   let composerRect = null;
   for (const el of composers) {
     if (el.closest('#ucontact-odoo-inbox-drawer, #ucontact-odoo-inbox-chip, .ucontact-odoo-popup')) continue;
     const ph = (el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || el.getAttribute('aria-label') || '').trim();
     if (/escribe\s+un\s+mensaje|write\s+a\s+message|type\s+a\s+message/i.test(ph) && isElementVisible(el)) {
+      composerEl = el;
       composerRect = el.getBoundingClientRect();
       break;
     }
   }
-  if (!composerRect) return null;
+  if (!composerEl || !composerRect) return null;
 
-  const candidates = document.querySelectorAll('span, div, p, a, b, strong, label, small, li, h1, h2, h3, h4, h5, h6');
-  for (const el of candidates) {
-    if (el.closest('#ucontact-odoo-inbox-drawer, #ucontact-odoo-inbox-chip, .ucontact-odoo-popup')) continue;
-    if (el.closest('[class*="softphone"], [class*="Softphone"], [class*="uphone"], [class*="Uphone"], [id*="softphone"], [id*="uphone"], [class*="phone-box"], [class*="dialer"]')) continue;
-    if (el.children.length > 2) continue;
-    const txt = (el.textContent || '').trim();
-    if (!txt || txt.length < 9 || txt.length > 20) continue;
-    if (!/^\+?[\d\s\-()]+$/.test(txt)) continue;
-    const digits = normalizePhone(txt);
-    if (digits.length !== TYPED_NUMBER_LENGTH) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width === 0 || r.height === 0 || r.height > 48) continue;
-    if (r.top < 40 || r.top > 240) continue;
-    if (r.left < composerRect.left - 40 || r.right > composerRect.right + 40) continue;
-    return { digits, element: el };
+  const findInScope = (root) => {
+    const matches = [];
+    const candidates = root.querySelectorAll('span, div, p, a, b, strong, label, small, li, h1, h2, h3, h4, h5, h6');
+    for (const el of candidates) {
+      if (el.closest('#ucontact-odoo-inbox-drawer, #ucontact-odoo-inbox-chip, .ucontact-odoo-popup')) continue;
+      if (el.closest('[class*="softphone"], [class*="Softphone"], [class*="uphone"], [class*="Uphone"], [id*="softphone"], [id*="uphone"], [class*="phone-box"], [class*="dialer"]')) continue;
+      if (el.children.length > 2) continue;
+      const txt = (el.textContent || '').trim();
+      if (!txt || txt.length < 9 || txt.length > 20) continue;
+      if (!/^\+?[\d\s\-()]+$/.test(txt)) continue;
+      const digits = normalizePhone(txt);
+      if (digits.length !== TYPED_NUMBER_LENGTH) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0 || r.height > 48) continue;
+      if (r.top < 40 || r.top > 240) continue;
+      if (r.left < composerRect.left - 40 || r.right > composerRect.right + 40) continue;
+      if (isInsideRightDrawer(el)) continue;
+      matches.push({ digits, element: el, left: r.left });
+    }
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => a.left - b.left);
+    return { digits: matches[0].digits, element: matches[0].element };
+  };
+
+  // Busca subiendo desde el cuadro "Escribe un mensaje" para quedarse dentro del contenedor del chat
+  // y no tocar nunca el panel flotante de llamadas de la derecha aunque esté desfijado.
+  let scope = composerEl.parentElement;
+  for (let i = 0; scope && scope !== document.body && i < 10; i++, scope = scope.parentElement) {
+    const found = findInScope(scope);
+    if (found) return found;
   }
-  return null;
+  return findInScope(document);
 }
 
 function findActiveInboxChatNumber() {
