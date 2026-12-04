@@ -1,5 +1,17 @@
 let lastOutputNumber = '';
 let outputDebounceTimer = null;
+let lastSmsNumber = '';
+let smsDebounceTimer = null;
+let activeSmsModal = null;
+let smsModalObserver = null;
+let activePopupNumber = '';
+let currentInboxNumber = '';
+let inboxDrawerEl = null;
+let inboxDrawerCollapsed = false;
+let inboxScanTimer = null;
+let inboxChipEl = null;
+let inboxChipContacts = null;
+let inboxChipState = 'idle';
 const activePopups = [];
 const pendingLookups = {};
 const lookupErrors = {};
@@ -16,10 +28,14 @@ console.log('[uContact Odoo] Content script loaded, hostname:', window.location.
 
 function init() {
   console.log('[uContact Odoo] init() called');
-  // Solo se busca en Odoo en dos casos: al digitar en el textarea #output
-  // del softphone y al recibir una llamada.
+  // Se busca en Odoo al digitar en #output del softphone, al escribir el número
+  // en el modal SMS / WhatsApp, al abrir un chat en Unified Inbox y al recibir una llamada.
   listenForPostMessages();
   monitorOutputTextarea();
+  monitorSmsWhatsappModal();
+  // Opción A (panel lateral derecho colapsable) — comentada para probar Opción B
+  // monitorUnifiedInboxChat();
+  monitorUnifiedInboxChip();
   injectCustomerPopupStyles();
 }
 
@@ -71,13 +87,14 @@ function checkOutput(output) {
     lastOutputNumber = '';
     return;
   }
-  if (digits === lastOutputNumber) return;
+  if (digits === lastOutputNumber && activePopups.length > 0 && activePopupNumber === digits) return;
   lastOutputNumber = digits;
 
   if (outputDebounceTimer) clearTimeout(outputDebounceTimer);
   outputDebounceTimer = setTimeout(() => {
+    if (activePopups.length > 0 && activePopupNumber === digits) return;
     console.log('[uContact Odoo] Number stable, looking up:', digits);
-    const rect = output.getBoundingClientRect();
+    const rect = getDialerAnchorRect(output);
     showLoadingPopup(digits, rect);
     lookupNumber(digits, (contacts) => {
       console.log('[uContact Odoo] Lookup response:', contacts ? contacts.length + ' contacts' : 'null');
@@ -88,6 +105,531 @@ function checkOutput(output) {
       }
     });
   }, 800);
+}
+
+function getDialerAnchorRect(output) {
+  let target = findSoftphoneRect();
+  if (!target && output) {
+    let cur = output.parentElement;
+    let best = output.getBoundingClientRect();
+    for (let i = 0; cur && cur !== document.body && i < 10; i++, cur = cur.parentElement) {
+      const r = cur.getBoundingClientRect();
+      if (r.width >= best.width && r.width <= 520 && r.height >= 300) {
+        best = r;
+      }
+    }
+    target = best;
+  }
+  if (!target) return null;
+  return {
+    top: target.top,
+    bottom: target.bottom,
+    left: target.left,
+    right: target.right,
+    width: target.width,
+    height: target.height,
+    placeLeft: true
+  };
+}
+
+function isElementVisible(el) {
+  if (!el || !el.isConnected) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+// Encuentra el contenedor del modal "SMS / WhatsApp" más cercano al input
+function findSmsWhatsappModal(input) {
+  if (!input || input.tagName !== 'INPUT') return null;
+  const type = (input.type || 'text').toLowerCase();
+  if (!['text', 'tel', 'number', 'search', ''].includes(type)) return null;
+  if (input.id === 'output') return null;
+
+  let cur = input.parentElement;
+  for (let depth = 0; cur && cur !== document.body && depth < 12; depth++, cur = cur.parentElement) {
+    const rect = cur.getBoundingClientRect();
+    if (rect.width < 200 || rect.height < 120) continue;
+    if (rect.width > window.innerWidth * 0.92 && rect.height > window.innerHeight * 0.92) break;
+    const text = cur.textContent || '';
+    if (/SMS\s*\/\s*WhatsApp/i.test(text) && (cur.querySelector('textarea') || /Iniciar\s+Interacci/i.test(text))) {
+      return cur;
+    }
+  }
+  return null;
+}
+
+function watchSmsModalClose(modal) {
+  activeSmsModal = modal;
+  if (smsModalObserver) smsModalObserver.disconnect();
+  const checkClosed = () => {
+    if (!activeSmsModal || !isElementVisible(activeSmsModal)) {
+      if (smsDebounceTimer) clearTimeout(smsDebounceTimer);
+      activeSmsModal = null;
+      lastSmsNumber = '';
+      if (smsModalObserver) { smsModalObserver.disconnect(); smsModalObserver = null; }
+      hideCustomerPopup();
+    }
+  };
+  smsModalObserver = new MutationObserver(checkClosed);
+  smsModalObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+}
+
+function monitorSmsWhatsappModal() {
+  const handleInput = (e) => {
+    const input = e.target;
+    const modal = findSmsWhatsappModal(input);
+    if (!modal) return;
+
+    const raw = (input.value || '').trim();
+    // Ignorar el campo de campaña/texto (solo números y caracteres telefónicos)
+    if (!raw || !/^[\d\s+\-()]+$/.test(raw)) {
+      if (smsDebounceTimer) clearTimeout(smsDebounceTimer);
+      lastSmsNumber = '';
+      return;
+    }
+
+    const rawDigits = raw.replace(/[^0-9]/g, '');
+    // Si está escribiendo con prefijo 51 (ej. 51917669478), esperar a que complete los 11 dígitos
+    if (rawDigits.startsWith('51') && rawDigits.length < 10) {
+      if (smsDebounceTimer) clearTimeout(smsDebounceTimer);
+      lastSmsNumber = '';
+      return;
+    }
+
+    const digits = normalizePhone(raw);
+    if (digits.length !== TYPED_NUMBER_LENGTH) {
+      if (smsDebounceTimer) clearTimeout(smsDebounceTimer);
+      lastSmsNumber = '';
+      return;
+    }
+    if (digits === lastSmsNumber) return;
+    lastSmsNumber = digits;
+
+    if (smsDebounceTimer) clearTimeout(smsDebounceTimer);
+    smsDebounceTimer = setTimeout(() => {
+      if (!isElementVisible(modal)) return;
+      console.log('[uContact Odoo] SMS/WhatsApp modal number stable, looking up:', digits);
+      watchSmsModalClose(modal);
+      hideCustomerPopup();
+      const r = modal.getBoundingClientRect();
+      const anchorRect = { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height, placeRight: true };
+      showLoadingPopup(digits, anchorRect);
+      lookupNumber(digits, (contacts) => {
+        if (!isElementVisible(modal)) { hideCustomerPopup(); return; }
+        const fresh = modal.getBoundingClientRect();
+        const freshAnchor = { top: fresh.top, bottom: fresh.bottom, left: fresh.left, right: fresh.right, width: fresh.width, height: fresh.height, placeRight: true };
+        if (contacts && contacts.length > 0) {
+          showCustomerPopup(contacts, digits, freshAnchor);
+        } else {
+          showNotFoundPopup(digits, freshAnchor);
+        }
+      });
+    }, 800);
+  };
+
+  document.addEventListener('input', handleInput, true);
+  document.addEventListener('change', handleInput, true);
+}
+
+function findActiveInboxChatMatch() {
+  const composers = document.querySelectorAll('textarea, input[type="text"], input:not([type]), [contenteditable="true"]');
+  let composerRect = null;
+  for (const el of composers) {
+    if (el.closest('#ucontact-odoo-inbox-drawer, #ucontact-odoo-inbox-chip, .ucontact-odoo-popup')) continue;
+    const ph = (el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || el.getAttribute('aria-label') || '').trim();
+    if (/escribe\s+un\s+mensaje|write\s+a\s+message|type\s+a\s+message/i.test(ph) && isElementVisible(el)) {
+      composerRect = el.getBoundingClientRect();
+      break;
+    }
+  }
+  if (!composerRect) return null;
+
+  const candidates = document.querySelectorAll('span, div, p, a, b, strong, label, small, li, h1, h2, h3, h4, h5, h6');
+  for (const el of candidates) {
+    if (el.closest('#ucontact-odoo-inbox-drawer, #ucontact-odoo-inbox-chip, .ucontact-odoo-popup')) continue;
+    if (el.children.length > 2) continue;
+    const txt = (el.textContent || '').trim();
+    if (!txt || txt.length < 9 || txt.length > 20) continue;
+    if (!/^\+?[\d\s\-()]+$/.test(txt)) continue;
+    const digits = normalizePhone(txt);
+    if (digits.length !== TYPED_NUMBER_LENGTH) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0 || r.height > 48) continue;
+    if (r.top < 40 || r.top > 240) continue;
+    if (r.left < composerRect.left - 40) continue;
+    return { digits, element: el };
+  }
+  return null;
+}
+
+function findActiveInboxChatNumber() {
+  const match = findActiveInboxChatMatch();
+  return match ? match.digits : '';
+}
+
+function getVisibleDialerOffset() {
+  const output = document.getElementById('output') || document.querySelector('textarea#output');
+  const softphone = document.querySelector('[class*="softphone"], [class*="Softphone"], [class*="uphone"], [class*="Uphone"], [id*="softphone"], [id*="uphone"], [class*="phone-box"], [class*="dialer"]');
+  let target = null;
+  if (softphone && isElementVisible(softphone)) {
+    const r = softphone.getBoundingClientRect();
+    if (r.right >= window.innerWidth - 40 && r.width >= 180 && r.width <= 520) target = r;
+  }
+  if (!target && output && isElementVisible(output)) {
+    let cur = output.parentElement;
+    let best = output.getBoundingClientRect();
+    for (let i = 0; cur && cur !== document.body && i < 12; i++, cur = cur.parentElement) {
+      const r = cur.getBoundingClientRect();
+      if (r.width >= best.width && r.width <= 520 && r.height >= 280) {
+        best = r;
+      }
+    }
+    if (best.right >= window.innerWidth - 40) target = best;
+  }
+  return target ? Math.max(0, Math.round(window.innerWidth - target.left)) : 0;
+}
+
+function updateInboxDrawerLayout() {
+  if (!inboxDrawerEl || !inboxDrawerEl.isConnected) return;
+  const dialerOffset = getVisibleDialerOffset();
+  const maxAvailable = Math.max(260, window.innerWidth - dialerOffset - 48);
+  const expandedWidth = Math.min(window.innerWidth < 1200 ? 305 : 344, maxAvailable);
+
+  inboxDrawerEl.style.right = `${dialerOffset}px`;
+  inboxDrawerEl.style.width = inboxDrawerCollapsed ? '0px' : `${expandedWidth}px`;
+  inboxDrawerEl.style.borderLeftWidth = inboxDrawerCollapsed ? '0px' : '3px';
+  inboxDrawerEl.style.boxShadow = inboxDrawerCollapsed ? 'none' : '-4px 4px 24px rgba(0,0,0,.22)';
+
+  const contentWrap = inboxDrawerEl.querySelector('#ucontact-odoo-drawer-content');
+  if (contentWrap) contentWrap.style.display = inboxDrawerCollapsed ? 'none' : 'flex';
+
+  const arrow = inboxDrawerEl.querySelector('#ucontact-odoo-drawer-arrow');
+  if (arrow) arrow.textContent = inboxDrawerCollapsed ? '◀' : '▶';
+}
+
+function ensureInboxDrawer() {
+  if (inboxDrawerEl && inboxDrawerEl.isConnected) {
+    updateInboxDrawerLayout();
+    return inboxDrawerEl;
+  }
+  const drawer = document.createElement('div');
+  drawer.id = 'ucontact-odoo-inbox-drawer';
+  drawer.style.cssText = `
+    position: fixed; top: 96px; right: 0; bottom: 12px; width: 344px;
+    z-index: 2147483640; display: flex; flex-direction: column;
+    background: #fff; border-radius: 12px 0 0 12px; border-left: 3px solid #009ddf;
+    box-shadow: -4px 4px 24px rgba(0,0,0,.22);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-size: 13px; color: #202124; line-height: 1.4;
+    transition: width 0.2s ease, right 0.2s ease;
+  `;
+
+  drawer.innerHTML = `
+    <button id="ucontact-odoo-drawer-toggle" title="Ocultar / mostrar panel Odoo" style="
+      position: absolute; left: -34px; top: 18px; width: 34px; padding: 10px 4px;
+      border: none; border-radius: 8px 0 0 8px; background: #009ddf; color: #fff;
+      cursor: pointer; box-shadow: -3px 2px 10px rgba(0,0,0,.2);
+      display: flex; flex-direction: column; align-items: center; gap: 6px;
+      font-family: inherit; font-size: 11px; font-weight: 700;
+    ">
+      <span id="ucontact-odoo-drawer-dot" style="width:8px;height:8px;border-radius:50%;background:#fff;"></span>
+      <span id="ucontact-odoo-drawer-arrow" style="font-size:12px;line-height:1;">▶</span>
+    </button>
+    <div id="ucontact-odoo-drawer-content" style="display:flex;flex-direction:column;height:100%;min-height:0;overflow:hidden;">
+      <div style="padding:10px 14px;border-bottom:1px solid #e3e6eb;display:flex;align-items:center;gap:8px;background:#f8f9fb;border-radius:12px 0 0 0;flex-shrink:0;">
+        <span style="font-size:11px;font-weight:700;color:#009ddf;text-transform:uppercase;letter-spacing:.5px;">Odoo</span>
+        <span id="ucontact-odoo-drawer-phone" style="flex:1;font-size:12px;color:#5f6368;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+        <button id="ucontact-odoo-drawer-refresh" title="Actualizar datos de Odoo" style="background:none;border:none;color:#5f6368;font-size:14px;cursor:pointer;padding:2px 4px;line-height:1;">↻</button>
+        <button id="ucontact-odoo-drawer-collapse" title="Ocultar panel" style="background:none;border:none;color:#9aa0a6;font-size:14px;cursor:pointer;padding:2px 4px;line-height:1;">▶</button>
+      </div>
+      <div id="ucontact-odoo-drawer-tabs" style="display:none;gap:6px;padding:8px 14px 0;flex-wrap:wrap;flex-shrink:0;"></div>
+      <div id="ucontact-odoo-drawer-body" style="flex:1;overflow-y:auto;overflow-x:hidden;padding:12px 16px 16px;"></div>
+    </div>
+  `;
+
+  drawer.querySelector('#ucontact-odoo-drawer-toggle').addEventListener('click', () => {
+    inboxDrawerCollapsed = !inboxDrawerCollapsed;
+    updateInboxDrawerLayout();
+  });
+  drawer.querySelector('#ucontact-odoo-drawer-collapse').addEventListener('click', () => {
+    inboxDrawerCollapsed = true;
+    updateInboxDrawerLayout();
+  });
+  drawer.querySelector('#ucontact-odoo-drawer-refresh').addEventListener('click', () => {
+    if (currentInboxNumber) loadInboxDrawerForNumber(currentInboxNumber);
+  });
+
+  document.body.appendChild(drawer);
+  inboxDrawerEl = drawer;
+  updateInboxDrawerLayout();
+  return drawer;
+}
+
+function setInboxDrawerStatusColor(color) {
+  if (!inboxDrawerEl) return;
+  inboxDrawerEl.style.borderLeftColor = color;
+  const dot = inboxDrawerEl.querySelector('#ucontact-odoo-drawer-dot');
+  if (dot) dot.style.background = color;
+}
+
+function hideInboxDrawer() {
+  if (inboxDrawerEl && inboxDrawerEl.isConnected) {
+    inboxDrawerEl.remove();
+  }
+  inboxDrawerEl = null;
+}
+
+function renderInboxDrawerContact(contacts, selectedIdx) {
+  if (!inboxDrawerEl) return;
+  const contact = contacts[selectedIdx] || contacts[0];
+  const hasDebt = contact._debt && Number(contact._debt.totalDebt || 0) > 0;
+  setInboxDrawerStatusColor(hasDebt ? '#d93025' : '#1e8e3e');
+
+  const tabsEl = inboxDrawerEl.querySelector('#ucontact-odoo-drawer-tabs');
+  if (contacts.length > 1) {
+    tabsEl.style.display = 'flex';
+    tabsEl.innerHTML = contacts.slice(0, 5).map((c, i) => `
+      <button data-tab-idx="${i}" style="
+        padding:4px 8px;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;
+        border:1px solid ${i === selectedIdx ? '#009ddf' : '#d2d6dc'};
+        background:${i === selectedIdx ? '#e8f4fd' : '#fff'};
+        color:${i === selectedIdx ? '#0064b4' : '#5f6368'};
+        max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+      ">${escapeHtml(c.name || `Contacto ${i + 1}`)}</button>
+    `).join('');
+    tabsEl.querySelectorAll('[data-tab-idx]').forEach(btn => {
+      btn.addEventListener('click', () => renderInboxDrawerContact(contacts, parseInt(btn.dataset.tabIdx, 10)));
+    });
+  } else {
+    tabsEl.style.display = 'none';
+    tabsEl.innerHTML = '';
+  }
+
+  const bodyEl = inboxDrawerEl.querySelector('#ucontact-odoo-drawer-body');
+  bodyEl.innerHTML = `
+    <div style="margin-bottom:8px;">${buildContactHeaderHtml(contact)}</div>
+    ${buildContactBodyHtml(contact)}
+  `;
+  bindInvoiceRowClicks(bodyEl);
+}
+
+function loadInboxDrawerForNumber(digits) {
+  const drawer = ensureInboxDrawer();
+  drawer.querySelector('#ucontact-odoo-drawer-phone').textContent = digits;
+  const tabsEl = drawer.querySelector('#ucontact-odoo-drawer-tabs');
+  tabsEl.style.display = 'none';
+  tabsEl.innerHTML = '';
+  setInboxDrawerStatusColor('#009ddf');
+  drawer.querySelector('#ucontact-odoo-drawer-body').innerHTML = `
+    <div style="display:flex;align-items:center;gap:12px;padding:16px 4px;">
+      <div class="ucontact-spinner" style="width:20px;height:20px;border:3px solid #e0e0e0;border-top-color:#009ddf;border-radius:50%;flex-shrink:0;"></div>
+      <div>
+        <div style="font-size:13px;font-weight:600;color:#333;">Buscando en Odoo...</div>
+        <div style="font-size:12px;color:#999;">${escapeHtml(digits)}</div>
+      </div>
+    </div>
+  `;
+
+  lookupNumber(digits, (contacts) => {
+    if (currentInboxNumber !== digits) return;
+    if (contacts && contacts.length > 0) {
+      renderInboxDrawerContact(contacts, 0);
+    } else {
+      const errorMsg = lookupErrors[digits] || '';
+      setInboxDrawerStatusColor(errorMsg ? '#d93025' : '#9aa0a6');
+      drawer.querySelector('#ucontact-odoo-drawer-body').innerHTML = `
+        <div style="text-align:center;padding:24px 8px;">
+          <div style="font-size:14px;font-weight:600;color:${errorMsg ? '#b03a2e' : '#5f6368'};margin-bottom:6px;">
+            ${errorMsg ? 'Error al consultar Odoo' : 'Cliente no encontrado'}
+          </div>
+          <div style="font-size:12px;color:${errorMsg ? '#b03a2e' : '#9aa0a6'};word-wrap:break-word;">
+            ${errorMsg ? escapeHtml(errorMsg) : `El número ${escapeHtml(digits)} no está registrado en Odoo`}
+          </div>
+        </div>
+      `;
+    }
+  });
+}
+
+function monitorUnifiedInboxChat() {
+  const scan = () => {
+    const digits = findActiveInboxChatNumber();
+    if (!digits) {
+      if (currentInboxNumber) {
+        currentInboxNumber = '';
+        hideInboxDrawer();
+      }
+      return;
+    }
+    if (digits !== currentInboxNumber) {
+      console.log('[uContact Odoo] Unified Inbox active chat number:', digits);
+      currentInboxNumber = digits;
+      loadInboxDrawerForNumber(digits);
+    } else if (inboxDrawerEl) {
+      updateInboxDrawerLayout();
+    }
+  };
+
+  const scheduleScan = () => {
+    if (inboxScanTimer) return;
+    inboxScanTimer = setTimeout(() => {
+      inboxScanTimer = null;
+      scan();
+    }, 300);
+  };
+
+  const obs = new MutationObserver(scheduleScan);
+  obs.observe(document.body, { childList: true, subtree: true });
+  window.addEventListener('resize', updateInboxDrawerLayout);
+  setInterval(scan, 1000);
+  scan();
+}
+
+// Opción B: chip en la barra del chat + popup flotante arrastrable al hacer clic
+function removeInboxChip() {
+  if (inboxChipEl && inboxChipEl.isConnected) inboxChipEl.remove();
+  inboxChipEl = null;
+}
+
+function renderInboxChipStyle() {
+  if (!inboxChipEl) return;
+  let dot = '#9aa0a6', bg = 'rgba(255,255,255,0.14)', border = 'rgba(255,255,255,0.35)', text = '#fff', label = 'Odoo';
+
+  if (inboxChipState === 'loading') {
+    dot = '#64b5f6';
+    label = 'Odoo · ...';
+  } else if (inboxChipState === 'found' && inboxChipContacts && inboxChipContacts.length > 0) {
+    const c = inboxChipContacts[0];
+    const debt = c._debt ? Number(c._debt.totalDebt || 0) : 0;
+    const partial = debt > 0 && ((c._debt && c._debt.invoices) || []).some(i => i.payment_state === 'partial');
+    if (debt <= 0) {
+      dot = '#1e8e3e'; bg = '#e6f4ea'; border = '#1e8e3e'; text = '#137333';
+      label = 'Odoo · Sin deuda';
+    } else if (partial) {
+      dot = '#f29900'; bg = '#fef7e0'; border = '#f29900'; text = '#b06000';
+      label = `Odoo · S/ ${debt.toFixed(2)} (Parcial)`;
+    } else {
+      dot = '#d93025'; bg = '#fce8e6'; border = '#d93025'; text = '#c5221f';
+      label = `Odoo · S/ ${debt.toFixed(2)}`;
+    }
+  } else if (inboxChipState === 'error') {
+    dot = '#d93025'; bg = '#fce8e6'; border = '#d93025'; text = '#c5221f';
+    label = 'Odoo · Error';
+  } else if (inboxChipState === 'not_found') {
+    dot = '#9aa0a6'; bg = '#f1f3f4'; border = '#dadce0'; text = '#5f6368';
+    label = 'Odoo · No registrado';
+  }
+
+  inboxChipEl.style.background = bg;
+  inboxChipEl.style.borderColor = border;
+  inboxChipEl.style.color = text;
+  inboxChipEl.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:${dot};flex-shrink:0;"></span><span>${escapeHtml(label)}</span>`;
+}
+
+function openPopupFromInboxChip() {
+  if (!currentInboxNumber) return;
+  if (activePopups.length > 0 && activePopupNumber === currentInboxNumber) {
+    hideCustomerPopup();
+    return;
+  }
+  const dialerOffset = getVisibleDialerOffset();
+  const r = inboxChipEl ? inboxChipEl.getBoundingClientRect() : { top: 96, bottom: 120, left: 320, right: 440 };
+  const maxRightEdge = window.innerWidth - dialerOffset - 12;
+  const clampedLeft = Math.max(12, Math.min(r.left, maxRightEdge - 340));
+  const anchorRect = { top: r.top, bottom: r.bottom, left: clampedLeft, right: clampedLeft + 340, width: 340, height: r.height || 24 };
+
+  if (inboxChipState === 'loading') {
+    showLoadingPopup(currentInboxNumber, anchorRect);
+  } else if (inboxChipContacts && inboxChipContacts.length > 0) {
+    showCustomerPopup(inboxChipContacts, currentInboxNumber, anchorRect);
+  } else {
+    showNotFoundPopup(currentInboxNumber, anchorRect);
+  }
+}
+
+function ensureInboxChip(anchorEl) {
+  if (inboxChipEl && inboxChipEl.isConnected && inboxChipEl.previousElementSibling === anchorEl) {
+    return inboxChipEl;
+  }
+  removeInboxChip();
+  const chip = document.createElement('button');
+  chip.id = 'ucontact-odoo-inbox-chip';
+  chip.type = 'button';
+  chip.title = 'Ver ficha del cliente en Odoo';
+  chip.style.cssText = `
+    display: inline-flex; align-items: center; gap: 6px;
+    margin-left: 8px; padding: 2px 9px; border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.35); background: rgba(255,255,255,0.14);
+    color: #fff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-size: 11px; font-weight: 700; line-height: 1.5; cursor: pointer;
+    vertical-align: middle; white-space: nowrap; transition: filter 0.15s;
+  `;
+  chip.addEventListener('mouseenter', () => { chip.style.filter = 'brightness(0.95)'; });
+  chip.addEventListener('mouseleave', () => { chip.style.filter = ''; });
+  chip.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openPopupFromInboxChip();
+  });
+  anchorEl.insertAdjacentElement('afterend', chip);
+  inboxChipEl = chip;
+  renderInboxChipStyle();
+  return chip;
+}
+
+function monitorUnifiedInboxChip() {
+  const scan = () => {
+    const match = findActiveInboxChatMatch();
+    if (!match) {
+      if (currentInboxNumber || inboxChipEl) {
+        currentInboxNumber = '';
+        inboxChipContacts = null;
+        inboxChipState = 'idle';
+        removeInboxChip();
+      }
+      return;
+    }
+
+    ensureInboxChip(match.element);
+
+    if (match.digits !== currentInboxNumber) {
+      console.log('[uContact Odoo] Unified Inbox chip number:', match.digits);
+      const prevNumber = currentInboxNumber;
+      const wasOpenForPrev = prevNumber && activePopups.length > 0 && activePopupNumber === prevNumber;
+      currentInboxNumber = match.digits;
+      inboxChipContacts = null;
+      inboxChipState = 'loading';
+      renderInboxChipStyle();
+      if (wasOpenForPrev) hideCustomerPopup();
+
+      lookupNumber(match.digits, (contacts) => {
+        if (currentInboxNumber !== match.digits) return;
+        if (contacts && contacts.length > 0) {
+          inboxChipContacts = contacts;
+          inboxChipState = 'found';
+        } else {
+          inboxChipContacts = null;
+          inboxChipState = lookupErrors[match.digits] ? 'error' : 'not_found';
+        }
+        renderInboxChipStyle();
+      });
+    }
+  };
+
+  const scheduleScan = () => {
+    if (inboxScanTimer) return;
+    inboxScanTimer = setTimeout(() => {
+      inboxScanTimer = null;
+      scan();
+    }, 300);
+  };
+
+  const obs = new MutationObserver(scheduleScan);
+  obs.observe(document.body, { childList: true, subtree: true });
+  setInterval(scan, 1000);
+  scan();
 }
 
 function isUcontactPage() {
@@ -134,7 +676,7 @@ function handleIncomingCall(number, rawData) {
   // Evita que el monitor del textarea/dialer dispare un segundo popup para el mismo número
   lastOutputNumber = digits;
   hideCustomerPopup();
-  const rect = findSoftphoneRect();
+  const rect = getDialerAnchorRect(document.getElementById('output') || document.querySelector('textarea#output'));
   showLoadingPopup(number, rect);
   lookupNumber(number, (contacts) => {
     console.log('[uContact Odoo] handleIncomingCall: lookup result:', contacts?.length || 0, 'contacts');
@@ -195,25 +737,18 @@ function lookupNumber(number, onResult) {
   });
 }
 
-function showCustomerPopup(contacts, number, anchorRect) {
-  function ld(v) { if (!v) return ''; const m = v.match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[3]}/${m[2]}/${m[1]}` : ''; }
-  if (!contacts || contacts.length === 0) {
-    showNotFoundPopup(number, anchorRect);
-    return;
-  }
-  removeLoadingPopups();
+function buildContactHeaderHtml(contact) {
+  const docType = Array.isArray(contact.l10n_latam_identification_type_id) ? contact.l10n_latam_identification_type_id[1] : 'DNI';
+  return `<div style="font-size:15px;font-weight:600;">${escapeHtml(contact.name)}</div>
+    ${contact.vat ? `<div style="font-size:12px;color:#5f6368;margin-top:2px;">${escapeHtml(`${docType} ${contact.vat}`)}</div>` : ''}
+    ${formatPhonesHtml(contact)}
+    ${Array.isArray(contact.commercial_partner_id) && contact.commercial_partner_id[0] !== contact.id
+      ? `<div style="font-size:12px;color:#5f6368;margin-top:2px;">Cliente: <b>${escapeHtml(contact.commercial_partner_id[1])}</b></div>` : ''}`;
+}
 
-  const shown = contacts.slice(0, 2);
+function buildContactBodyHtml(contact) {
+  const ld = (v) => { if (!v) return ''; const m = v.match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[3]}/${m[2]}/${m[1]}` : ''; };
   const label = 'font-size:11px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.4px;margin-bottom:4px;';
-
-  const headerOf = (contact) => {
-    const docType = Array.isArray(contact.l10n_latam_identification_type_id) ? contact.l10n_latam_identification_type_id[1] : 'DNI';
-    return `<div style="font-size:15px;font-weight:600;">${escapeHtml(contact.name)}</div>
-      ${contact.vat ? `<div style="font-size:12px;color:#5f6368;margin-top:2px;">${escapeHtml(`${docType} ${contact.vat}`)}</div>` : ''}
-      ${formatPhonesHtml(contact)}
-      ${Array.isArray(contact.commercial_partner_id) && contact.commercial_partner_id[0] !== contact.id
-        ? `<div style="font-size:12px;color:#5f6368;margin-top:2px;">Cliente: <b>${escapeHtml(contact.commercial_partner_id[1])}</b></div>` : ''}`;
-  };
 
   const invoiceCard = (inv) => {
     const st = invoiceStatus(inv.payment_state);
@@ -256,13 +791,23 @@ function showCustomerPopup(contacts, number, anchorRect) {
       ['Meses', subscriptionMonths(sub)],
       ...(showReason ? [['Motivo de baja', sub.reason]] : [])
     ];
-    const cols = 'grid-template-columns:.8fr 1.1fr 1fr 1.1fr;gap:6px;';
+    const cols = 'grid-template-columns:.65fr 1fr 1.25fr 1fr;gap:6px;';
+    const stateBadge = (state) => {
+      const raw = String(state || '').trim();
+      if (!raw) return cell('—');
+      const s = raw.toLowerCase();
+      let bg = '#e3e6eb', color = '#3c4043';
+      if (/activ|progres|curso/.test(s)) { bg = '#22c55e'; color = '#111827'; }
+      else if (/baja|cancel|cerrad|inactiv/.test(s)) { bg = '#c0392b'; color = '#ffffff'; }
+      else if (/susp|paus|bloq|cort/.test(s)) { bg = '#f5a600'; color = '#111827'; }
+      return `<div style="min-width:0;overflow:hidden;"><span title="${escapeHtml(raw)}" style="display:inline-block;max-width:100%;padding:2px 7px;border-radius:999px;background:${bg};color:${color};font-size:10px;font-weight:700;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;">${escapeHtml(raw)}</span></div>`;
+    };
     return `<div style="border:1px solid #e3e6eb;border-radius:12px;padding:10px 12px;margin-bottom:10px;background:#fff;">
       <div style="display:grid;${cols}font-size:10px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.3px;line-height:1.25;padding-bottom:6px;border-bottom:1px solid #e3e6eb;">
         <div>Sub order</div><div>Cod suscripción</div><div>Estado sus.</div><div>Importe adeudado</div>
       </div>
-      <div style="display:grid;${cols}font-size:12px;padding-top:6px;">
-        ${cell(sub.subOrder)}${cell(sub.code)}${cell(sub.state)}${cell(`S/ ${owed.toFixed(2)}`, '#d93025')}
+      <div style="display:grid;${cols}font-size:12px;padding-top:6px;align-items:center;">
+        ${cell(sub.subOrder)}${cell(sub.code)}${stateBadge(sub.state)}${cell(`S/ ${owed.toFixed(2)}`, '#d93025')}
       </div>
       ${sub.address ? `<div style="margin-top:8px;background:#f8f9fb;border:1px solid #e3e6eb;border-radius:10px;padding:8px 12px;">
         <div style="font-size:10px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.3px;margin-bottom:2px;">Dirección</div>
@@ -278,43 +823,66 @@ function showCustomerPopup(contacts, number, anchorRect) {
     </div>`;
   };
 
-  const bodyOf = (contact) => {
-    const addresses = serviceAddresses(contact);
-    const totalDebt = contact._debt ? Number(contact._debt.totalDebt || 0) : 0;
-    const invoices = contact._lastInvoices || [];
-    const groups = invoices.length ? groupInvoices(invoices) : [];
-    const hasSubAddresses = groups.some(g => g.sub && g.sub.address);
-    return `
-      ${addresses.length && !hasSubAddresses ? `
-        <div style="padding:10px 0;border-top:1px solid #f1f3f4;">
-          <div style="${label}">${addresses.length > 1 ? `Direcciones (${addresses.length})` : 'Dirección'}</div>
-          ${addresses.map(a => `<div>${escapeHtml(a)}</div>`).join('')}
-        </div>` : ''}
-
-      ${(() => {
-        // Rojo: debe · Amarillo: pago parcial · Verde: sin deuda
-        const partial = totalDebt > 0 && ((contact._debt && contact._debt.invoices) || []).some(i => i.payment_state === 'partial');
-        const c = totalDebt <= 0 ? { line: '#1e8e3e', bg: '#e6f4ea', text: '#1e8e3e', tag: '' }
-          : partial ? { line: '#f29900', bg: '#fef7e0', text: '#b06000', tag: 'Parcial' }
-            : { line: '#d93025', bg: '#fce8e6', text: '#d93025', tag: '' };
-        return `<div style="margin:10px 0;padding:10px 12px;border:2px solid ${c.line};background:${c.bg};border-radius:10px;display:flex;justify-content:space-between;align-items:center;">
-          <div style="${label}margin:0;color:${c.text};">Deuda${c.tag ? ` · ${c.tag}` : ''}</div>
-          <span style="font-size:16px;font-weight:700;color:${c.text};">S/ ${totalDebt.toFixed(2)}</span>
-        </div>`;
-      })()}
-
-      <div style="padding-top:10px;border-top:1px solid #f1f3f4;">
-        <div style="${label}">Facturas pendientes</div>
-        ${groups.length
-        ? groups.map(subscriptionCard).join('')
-        : `<div style="font-size:12px;color:${contact._invoicesError ? '#d93025' : '#9aa0a6'};padding-bottom:6px;">${contact._invoicesError ? 'No se pudieron cargar las facturas: ' + escapeHtml(contact._invoicesError) : 'Sin facturas pendientes'}</div>`}
-      </div>`;
-  };
-
-  const legend = `
+  const addresses = serviceAddresses(contact);
+  const totalDebt = contact._debt ? Number(contact._debt.totalDebt || 0) : 0;
+  const invoices = contact._lastInvoices || [];
+  const groups = invoices.length ? groupInvoices(invoices) : [];
+  const hasSubAddresses = groups.some(g => g.sub && g.sub.address);
+  const legend = invoices.length ? `
     <div style="display:flex;gap:12px;margin-top:6px;font-size:11px;color:#9aa0a6;">
       ${['partial', 'not_paid'].map(k => { const s = invoiceStatus(k); return `<span><span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${s.text};margin-right:4px;vertical-align:middle;"></span>${s.label}</span>`; }).join('')}
-    </div>`;
+    </div>` : '';
+
+  return `
+    ${addresses.length && !hasSubAddresses ? `
+      <div style="padding:10px 0;border-top:1px solid #f1f3f4;">
+        <div style="${label}">${addresses.length > 1 ? `Direcciones (${addresses.length})` : 'Dirección'}</div>
+        ${addresses.map(a => `<div>${escapeHtml(a)}</div>`).join('')}
+      </div>` : ''}
+
+    ${(() => {
+      // Rojo: debe · Amarillo: pago parcial · Verde: sin deuda
+      const partial = totalDebt > 0 && ((contact._debt && contact._debt.invoices) || []).some(i => i.payment_state === 'partial');
+      const c = totalDebt <= 0 ? { line: '#1e8e3e', bg: '#e6f4ea', text: '#1e8e3e', tag: '' }
+        : partial ? { line: '#f29900', bg: '#fef7e0', text: '#b06000', tag: 'Parcial' }
+          : { line: '#d93025', bg: '#fce8e6', text: '#d93025', tag: '' };
+      return `<div style="margin:10px 0;padding:10px 12px;border:2px solid ${c.line};background:${c.bg};border-radius:10px;display:flex;justify-content:space-between;align-items:center;">
+        <div style="${label}margin:0;color:${c.text};">Deuda${c.tag ? ` · ${c.tag}` : ''}</div>
+        <span style="font-size:16px;font-weight:700;color:${c.text};">S/ ${totalDebt.toFixed(2)}</span>
+      </div>`;
+    })()}
+
+    <div style="padding-top:10px;border-top:1px solid #f1f3f4;">
+      <div style="${label}">Facturas pendientes</div>
+      ${groups.length
+        ? groups.map(subscriptionCard).join('')
+        : `<div style="font-size:12px;color:${contact._invoicesError ? '#d93025' : '#9aa0a6'};padding-bottom:6px;">${contact._invoicesError ? 'No se pudieron cargar las facturas: ' + escapeHtml(contact._invoicesError) : 'Sin facturas pendientes'}</div>`}
+    </div>
+    ${legend}`;
+}
+
+function bindInvoiceRowClicks(container) {
+  container.querySelectorAll('[data-invoice-id]').forEach(row => {
+    row.addEventListener('mouseenter', () => { row.style.background = '#eef1f5'; });
+    row.addEventListener('mouseleave', () => { row.style.background = '#f8f9fb'; });
+    row.addEventListener('click', () => {
+      const subId = parseInt(row.dataset.subId);
+      chrome.runtime.sendMessage(subId
+        ? { action: 'openSubscription', model: row.dataset.subModel, id: subId }
+        : { action: 'openInOdoo', model: 'account.move', id: parseInt(row.dataset.invoiceId), viewType: 'form' });
+    });
+  });
+}
+
+function showCustomerPopup(contacts, number, anchorRect) {
+  if (!contacts || contacts.length === 0) {
+    showNotFoundPopup(number, anchorRect);
+    return;
+  }
+  hideCustomerPopup();
+  activePopupNumber = normalizePhone(number);
+
+  const shown = contacts.slice(0, 2);
 
   // Una ventana independiente por cliente (máx. 2), cada una movible y con su propio cierre
   const popups = shown.map((contact) => {
@@ -332,12 +900,11 @@ function showCustomerPopup(contacts, number, anchorRect) {
 
     popup.innerHTML = `
       <div class="ucontact-popup-header" style="cursor:move;user-select:none;padding:14px 16px 10px;display:flex;gap:8px;align-items:flex-start;">
-        <div style="flex:1;min-width:0;">${headerOf(contact)}</div>
+        <div style="flex:1;min-width:0;">${buildContactHeaderHtml(contact)}</div>
         <button class="ucontact-popup-close" title="Cerrar" style="background:none;border:none;color:#9aa0a6;font-size:16px;cursor:pointer;padding:0 2px;line-height:1;">✕</button>
       </div>
       <div style="padding:0 16px 14px;">
-        ${bodyOf(contact)}
-        ${(contact._lastInvoices || []).length ? legend : ''}
+        ${buildContactBodyHtml(contact)}
       </div>
     `;
 
@@ -346,16 +913,7 @@ function showCustomerPopup(contacts, number, anchorRect) {
       removePopup(popup);
     });
 
-    popup.querySelectorAll('[data-invoice-id]').forEach(row => {
-      row.addEventListener('mouseenter', () => { row.style.background = '#eef1f5'; });
-      row.addEventListener('mouseleave', () => { row.style.background = '#f8f9fb'; });
-      row.addEventListener('click', () => {
-        const subId = parseInt(row.dataset.subId);
-        chrome.runtime.sendMessage(subId
-          ? { action: 'openSubscription', model: row.dataset.subModel, id: subId }
-          : { action: 'openInOdoo', model: 'account.move', id: parseInt(row.dataset.invoiceId), viewType: 'form' });
-      });
-    });
+    bindInvoiceRowClicks(popup);
 
     document.body.appendChild(popup);
     makePopupDraggable(popup);
@@ -366,14 +924,19 @@ function showCustomerPopup(contacts, number, anchorRect) {
   // Más de 2 contactos con el mismo número: ventana aparte con la lista completa
   if (contacts.length > 2) popups.push(contactListPopup(contacts, number, shown.length));
 
-  // La primera junto al softphone; las demás a su lado (izquierda, o derecha si no cabe)
+  // La primera junto al softphone (o a la derecha del modal); las demás a su lado sin tapar el modal
   positionPopup(popups[0], anchorRect);
   const gap = 12;
   for (let i = 1; i < popups.length; i++) {
     const prev = popups[i - 1].getBoundingClientRect();
     const w = popups[i].offsetWidth;
-    let left = prev.left - w - gap;
-    if (left < gap) left = Math.min(prev.right + gap, window.innerWidth - w - gap);
+    let left;
+    if (anchorRect && anchorRect.placeRight && i === 1 && anchorRect.left - w - gap >= gap) {
+      left = anchorRect.left - w - gap;
+    } else {
+      left = prev.left - w - gap;
+      if (left < gap) left = Math.min(prev.right + gap, window.innerWidth - w - gap);
+    }
     popups[i].style.top = `${prev.top}px`;
     popups[i].style.left = `${Math.max(gap, left)}px`;
   }
@@ -466,7 +1029,27 @@ function positionPopup(popup, anchorRect) {
   let top = 80;
   let left = Math.max(pad, window.innerWidth - popup.offsetWidth - pad);
 
-  if (anchorRect) {
+  if (anchorRect && anchorRect.placeRight) {
+    top = Math.max(pad, anchorRect.top);
+    const rightPos = anchorRect.right + pad;
+    if (rightPos + popup.offsetWidth + pad <= window.innerWidth) {
+      left = rightPos;
+    } else if (anchorRect.left - popup.offsetWidth - pad >= pad) {
+      left = anchorRect.left - popup.offsetWidth - pad;
+    } else {
+      left = Math.max(pad, window.innerWidth - popup.offsetWidth - pad);
+    }
+  } else if (anchorRect && anchorRect.placeLeft) {
+    top = Math.max(pad, anchorRect.top);
+    const leftPos = anchorRect.left - popup.offsetWidth - pad;
+    if (leftPos >= pad) {
+      left = leftPos;
+    } else if (anchorRect.right + popup.offsetWidth + pad <= window.innerWidth) {
+      left = anchorRect.right + pad;
+    } else {
+      left = pad;
+    }
+  } else if (anchorRect) {
     const spaceBelow = window.innerHeight - anchorRect.bottom;
     const spaceAbove = anchorRect.top;
     if (spaceBelow > popup.offsetHeight + 20) {
@@ -491,6 +1074,7 @@ function removePopup(popup) {
   popup.remove();
   const idx = activePopups.indexOf(popup);
   if (idx >= 0) activePopups.splice(idx, 1);
+  if (activePopups.length === 0) activePopupNumber = '';
 }
 
 function hideCustomerPopup() {
@@ -501,7 +1085,8 @@ function hideCustomerPopup() {
 }
 
 function showNotFoundPopup(number, anchorRect) {
-  removeLoadingPopups();
+  hideCustomerPopup();
+  activePopupNumber = normalizePhone(number);
   const errorMsg = lookupErrors[number] || '';
   const popup = document.createElement('div');
   popup.id = 'ucontact-odoo-popup';
@@ -544,12 +1129,13 @@ function showNotFoundPopup(number, anchorRect) {
   makePopupDraggable(popup, '#ucontact-popup-header', '#ucontact-popup-close');
 
   document.body.appendChild(popup);
-  positionPopupSimple(popup, null);
+  positionPopupSimple(popup, anchorRect && (anchorRect.placeRight || anchorRect.placeLeft) ? anchorRect : null);
 
   activePopups.push(popup);
 }
 
 function showLoadingPopup(number, anchorRect) {
+  hideCustomerPopup();
   const popup = document.createElement('div');
   popup.id = 'ucontact-odoo-popup';
   popup.style.cssText = `
@@ -583,7 +1169,25 @@ function positionPopupSimple(popup, anchorRect) {
   const pad = 12;
   popup.style.top = `${80}px`;
   popup.style.left = `${Math.max(pad, window.innerWidth - popup.offsetWidth - pad)}px`;
-  if (anchorRect) {
+  if (anchorRect && anchorRect.placeRight) {
+    popup.style.top = `${Math.max(pad, anchorRect.top)}px`;
+    const rightPos = anchorRect.right + pad;
+    if (rightPos + popup.offsetWidth + pad <= window.innerWidth) {
+      popup.style.left = `${rightPos}px`;
+    } else if (anchorRect.left - popup.offsetWidth - pad >= pad) {
+      popup.style.left = `${anchorRect.left - popup.offsetWidth - pad}px`;
+    }
+  } else if (anchorRect && anchorRect.placeLeft) {
+    popup.style.top = `${Math.max(pad, anchorRect.top)}px`;
+    const leftPos = anchorRect.left - popup.offsetWidth - pad;
+    if (leftPos >= pad) {
+      popup.style.left = `${leftPos}px`;
+    } else if (anchorRect.right + popup.offsetWidth + pad <= window.innerWidth) {
+      popup.style.left = `${anchorRect.right + pad}px`;
+    } else {
+      popup.style.left = `${pad}px`;
+    }
+  } else if (anchorRect) {
     const spaceBelow = window.innerHeight - anchorRect.bottom;
     if (spaceBelow > popup.offsetHeight + 20) popup.style.top = `${anchorRect.bottom + 8}px`;
     else popup.style.top = `${Math.max(pad, anchorRect.top)}px`;
