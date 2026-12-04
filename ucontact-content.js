@@ -249,6 +249,7 @@ function findActiveInboxChatMatch() {
   const candidates = document.querySelectorAll('span, div, p, a, b, strong, label, small, li, h1, h2, h3, h4, h5, h6');
   for (const el of candidates) {
     if (el.closest('#ucontact-odoo-inbox-drawer, #ucontact-odoo-inbox-chip, .ucontact-odoo-popup')) continue;
+    if (el.closest('[class*="softphone"], [class*="Softphone"], [class*="uphone"], [class*="Uphone"], [id*="softphone"], [id*="uphone"], [class*="phone-box"], [class*="dialer"]')) continue;
     if (el.children.length > 2) continue;
     const txt = (el.textContent || '').trim();
     if (!txt || txt.length < 9 || txt.length > 20) continue;
@@ -258,7 +259,7 @@ function findActiveInboxChatMatch() {
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0 || r.height > 48) continue;
     if (r.top < 40 || r.top > 240) continue;
-    if (r.left < composerRect.left - 40) continue;
+    if (r.left < composerRect.left - 40 || r.right > composerRect.right + 40) continue;
     return { digits, element: el };
   }
   return null;
@@ -855,8 +856,8 @@ function buildContactBodyHtml(contact) {
     <div style="padding-top:10px;border-top:1px solid #f1f3f4;">
       <div style="${label}">Facturas pendientes</div>
       ${groups.length
-        ? groups.map(subscriptionCard).join('')
-        : `<div style="font-size:12px;color:${contact._invoicesError ? '#d93025' : '#9aa0a6'};padding-bottom:6px;">${contact._invoicesError ? 'No se pudieron cargar las facturas: ' + escapeHtml(contact._invoicesError) : 'Sin facturas pendientes'}</div>`}
+      ? groups.map(subscriptionCard).join('')
+      : `<div style="font-size:12px;color:${contact._invoicesError ? '#d93025' : '#9aa0a6'};padding-bottom:6px;">${contact._invoicesError ? 'No se pudieron cargar las facturas: ' + escapeHtml(contact._invoicesError) : 'Sin facturas pendientes'}</div>`}
     </div>
     ${legend}`;
 }
