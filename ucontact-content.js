@@ -262,6 +262,19 @@ function findActiveInboxChatMatch() {
   }
   if (!composerEl || !composerRect) return null;
 
+  // El input "Escribe un mensaje" se achica mucho en pantallas pequeñas porque comparte fila con los
+  // botones de emoji/mic/clip/enviar; subimos a su barra contenedora para obtener el ancho real del chat.
+  let chatBarRect = composerRect;
+  let barCur = composerEl.parentElement;
+  for (let i = 0; barCur && barCur !== document.body && i < 5; i++, barCur = barCur.parentElement) {
+    const br = barCur.getBoundingClientRect();
+    if (br.height > 0 && br.height <= 110 && br.width >= chatBarRect.width && br.width <= window.innerWidth - 60) {
+      chatBarRect = br;
+    } else if (br.height > 110) {
+      break;
+    }
+  }
+
   const findInScope = (root) => {
     const matches = [];
     const candidates = root.querySelectorAll('span, div, p, a, b, strong, label, small, li, h1, h2, h3, h4, h5, h6');
@@ -277,13 +290,13 @@ function findActiveInboxChatMatch() {
       const r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0 || r.height > 48) continue;
       if (r.top < 40 || r.top > 240) continue;
-      if (r.left < composerRect.left - 40 || r.right > composerRect.right + 40) continue;
+      if (r.left < chatBarRect.left - 40 || r.right > chatBarRect.right + 40) continue;
       if (isInsideRightDrawer(el)) continue;
       matches.push({ digits, element: el, left: r.left });
     }
     if (matches.length === 0) return null;
     matches.sort((a, b) => a.left - b.left);
-    return { digits: matches[0].digits, element: matches[0].element };
+    return { digits: matches[0].digits, element: matches[0].element, chatRect: chatBarRect };
   };
 
   // Busca subiendo desde el cuadro "Escribe un mensaje" para quedarse dentro del contenedor del chat
@@ -567,10 +580,11 @@ function openPopupFromInboxChip() {
     return;
   }
   const dialerOffset = getVisibleDialerOffset();
+  const popupWidth = Math.min(340, window.innerWidth - 24);
   const r = inboxChipEl ? inboxChipEl.getBoundingClientRect() : { top: 96, bottom: 120, left: 320, right: 440 };
-  const maxRightEdge = window.innerWidth - dialerOffset - 12;
-  const clampedLeft = Math.max(12, Math.min(r.left, maxRightEdge - 340));
-  const anchorRect = { top: r.top, bottom: r.bottom, left: clampedLeft, right: clampedLeft + 340, width: 340, height: r.height || 24 };
+  const maxRightEdge = Math.max(popupWidth + 12, window.innerWidth - dialerOffset - 12);
+  const clampedLeft = Math.max(12, Math.min(r.left, maxRightEdge - popupWidth));
+  const anchorRect = { top: r.top, bottom: r.bottom, left: clampedLeft, right: clampedLeft + popupWidth, width: popupWidth, height: r.height || 24 };
 
   if (inboxChipState === 'loading') {
     showLoadingPopup(currentInboxNumber, anchorRect);
@@ -581,16 +595,49 @@ function openPopupFromInboxChip() {
   }
 }
 
-function ensureInboxChip(anchorEl) {
-  if (inboxChipEl && inboxChipEl.isConnected && inboxChipEl.previousElementSibling === anchorEl) {
-    return inboxChipEl;
+function positionFloatingInboxChip(chip, anchorEl, chatRect) {
+  const ar = anchorEl.getBoundingClientRect();
+  let headerBottom = ar.bottom;
+  let cur = anchorEl.parentElement;
+  for (let i = 0; cur && cur !== document.body && i < 5; i++, cur = cur.parentElement) {
+    const cr = cur.getBoundingClientRect();
+    if (cr.height >= ar.height && cr.height <= 110 && cr.bottom >= headerBottom && cr.bottom <= 220) {
+      headerBottom = cr.bottom;
+    }
+  }
+  const dialerOffset = getVisibleDialerOffset();
+  const chatRight = chatRect ? Math.min(chatRect.right, window.innerWidth - dialerOffset) : (window.innerWidth - dialerOffset);
+  const rightPx = Math.max(10, Math.round(window.innerWidth - chatRight + 10));
+  chip.style.top = `${Math.max(48, Math.round(headerBottom + 6))}px`;
+  chip.style.right = `${rightPx}px`;
+}
+
+function ensureInboxChip(anchorEl, chatRect) {
+  const isNarrow = !!(chatRect && chatRect.width < 500);
+  const mode = isNarrow ? 'floating' : 'inline';
+
+  if (inboxChipEl && inboxChipEl.isConnected && inboxChipEl.dataset.mode === mode) {
+    if (mode === 'inline' && inboxChipEl.previousElementSibling === anchorEl) return inboxChipEl;
+    if (mode === 'floating') {
+      positionFloatingInboxChip(inboxChipEl, anchorEl, chatRect);
+      return inboxChipEl;
+    }
   }
   removeInboxChip();
   const chip = document.createElement('button');
   chip.id = 'ucontact-odoo-inbox-chip';
   chip.type = 'button';
+  chip.dataset.mode = mode;
   chip.title = 'Ver ficha del cliente en Odoo';
-  chip.style.cssText = `
+  chip.style.cssText = mode === 'floating' ? `
+    position: fixed; z-index: 2147483630;
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.35); background: rgba(30,36,48,0.92);
+    color: #fff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-size: 11px; font-weight: 700; line-height: 1.4; cursor: pointer;
+    white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.3); transition: filter 0.15s;
+  ` : `
     display: inline-flex; align-items: center; gap: 6px;
     margin-left: 8px; padding: 2px 9px; border-radius: 999px;
     border: 1px solid rgba(255,255,255,0.35); background: rgba(255,255,255,0.14);
@@ -605,7 +652,12 @@ function ensureInboxChip(anchorEl) {
     e.stopPropagation();
     openPopupFromInboxChip();
   });
-  anchorEl.insertAdjacentElement('afterend', chip);
+  if (mode === 'floating') {
+    document.body.appendChild(chip);
+    positionFloatingInboxChip(chip, anchorEl, chatRect);
+  } else {
+    anchorEl.insertAdjacentElement('afterend', chip);
+  }
   inboxChipEl = chip;
   renderInboxChipStyle();
   return chip;
@@ -624,7 +676,7 @@ function monitorUnifiedInboxChip() {
       return;
     }
 
-    ensureInboxChip(match.element);
+    ensureInboxChip(match.element, match.chatRect);
 
     if (match.digits !== currentInboxNumber) {
       console.log('[uContact Odoo] Unified Inbox chip number:', match.digits);
@@ -660,6 +712,7 @@ function monitorUnifiedInboxChip() {
 
   const obs = new MutationObserver(scheduleScan);
   obs.observe(document.body, { childList: true, subtree: true });
+  window.addEventListener('resize', scheduleScan);
   setInterval(scan, 1000);
   scan();
 }
@@ -834,12 +887,14 @@ function buildContactBodyHtml(contact) {
       else if (/susp|paus|bloq|cort/.test(s)) { bg = '#f5a600'; color = '#111827'; }
       return `<div style="min-width:0;overflow:hidden;"><span title="${escapeHtml(raw)}" style="display:inline-block;max-width:100%;padding:2px 7px;border-radius:999px;background:${bg};color:${color};font-size:10px;font-weight:700;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;">${escapeHtml(raw)}</span></div>`;
     };
-    return `<div style="border:1px solid #e3e6eb;border-radius:12px;padding:10px 12px;margin-bottom:10px;background:#fff;">
+    const subId = sub.subscriptionId || sub.orderId;
+    const subModel = sub.subscriptionId ? 'sale.subscription' : 'sale.order';
+    return `<div ${subId ? `data-sub-card-id="${subId}" data-sub-card-model="${subModel}" title="Abrir suscripción en Odoo"` : ''} style="border:1px solid #e3e6eb;border-radius:12px;padding:10px 12px;margin-bottom:10px;background:#fff;${subId ? 'cursor:pointer;transition:border-color .15s,box-shadow .15s;' : ''}">
       <div style="display:grid;${cols}font-size:10px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.3px;line-height:1.25;padding-bottom:6px;border-bottom:1px solid #e3e6eb;">
         <div>Sub order</div><div>Cod suscripción</div><div>Estado sus.</div><div>Importe adeudado</div>
       </div>
       <div style="display:grid;${cols}font-size:12px;padding-top:6px;align-items:center;">
-        ${cell(sub.subOrder)}${cell(sub.code)}${stateBadge(sub.state)}${cell(`S/ ${owed.toFixed(2)}`, '#d93025')}
+        ${cell(sub.subOrder)}${cell(sub.code)}${stateBadge(sub.state)}${cell(`S/ ${owed.toFixed(2)}`, owed > 0 ? '#d93025' : '#1e8e3e')}
       </div>
       ${sub.address ? `<div style="margin-top:8px;background:#f8f9fb;border:1px solid #e3e6eb;border-radius:10px;padding:8px 12px;">
         <div style="font-size:10px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.3px;margin-bottom:2px;">Dirección</div>
@@ -858,7 +913,8 @@ function buildContactBodyHtml(contact) {
   const addresses = serviceAddresses(contact);
   const totalDebt = contact._debt ? Number(contact._debt.totalDebt || 0) : 0;
   const invoices = contact._lastInvoices || [];
-  const groups = invoices.length ? groupInvoices(invoices) : [];
+  const subs = contact._subscriptions || [];
+  const groups = invoices.length ? groupInvoices(invoices) : subs.map(sub => ({ sub, invoices: [] }));
   const hasSubAddresses = groups.some(g => g.sub && g.sub.address);
   const legend = invoices.length ? `
     <div style="display:flex;gap:12px;margin-top:6px;font-size:11px;color:#9aa0a6;">
@@ -885,7 +941,7 @@ function buildContactBodyHtml(contact) {
     })()}
 
     <div style="padding-top:10px;border-top:1px solid #f1f3f4;">
-      <div style="${label}">Facturas pendientes</div>
+      <div style="${label}">${invoices.length ? 'Facturas pendientes' : (groups.length ? 'Suscripciones' : 'Facturas pendientes')}</div>
       ${groups.length
       ? groups.map(subscriptionCard).join('')
       : `<div style="font-size:12px;color:${contact._invoicesError ? '#d93025' : '#9aa0a6'};padding-bottom:6px;">${contact._invoicesError ? 'No se pudieron cargar las facturas: ' + escapeHtml(contact._invoicesError) : 'Sin facturas pendientes'}</div>`}
@@ -897,13 +953,322 @@ function bindInvoiceRowClicks(container) {
   container.querySelectorAll('[data-invoice-id]').forEach(row => {
     row.addEventListener('mouseenter', () => { row.style.background = '#eef1f5'; });
     row.addEventListener('mouseleave', () => { row.style.background = '#f8f9fb'; });
-    row.addEventListener('click', () => {
+    row.addEventListener('click', (e) => {
+      e.stopPropagation();
       const subId = parseInt(row.dataset.subId);
       chrome.runtime.sendMessage(subId
         ? { action: 'openSubscription', model: row.dataset.subModel, id: subId }
         : { action: 'openInOdoo', model: 'account.move', id: parseInt(row.dataset.invoiceId), viewType: 'form' });
     });
   });
+  container.querySelectorAll('[data-sub-card-id]').forEach(card => {
+    card.addEventListener('mouseenter', () => { card.style.borderColor = '#1967d2'; card.style.boxShadow = '0 2px 8px rgba(25,103,210,.12)'; });
+    card.addEventListener('mouseleave', () => { card.style.borderColor = '#e3e6eb'; card.style.boxShadow = 'none'; });
+    card.addEventListener('click', () => {
+      chrome.runtime.sendMessage({ action: 'openSubscription', model: card.dataset.subCardModel, id: parseInt(card.dataset.subCardId, 10) });
+    });
+  });
+}
+
+function formatOdooDate(val) {
+  const m = String(val || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : '';
+}
+
+function formatOdooDateTime(val) {
+  const s = String(val || '').trim();
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/);
+  if (!m) return '';
+  if (m[4] === undefined) return `${m[3]}/${m[2]}/${m[1]}`;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5])));
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function daysAgoLabel(val) {
+  const m = String(val || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return '';
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.round((today - d) / 86400000);
+  if (diff === 0) return 'hoy';
+  if (diff === 1) return 'hace 1 día';
+  if (diff > 1) return `hace ${diff} días`;
+  if (diff === -1) return 'mañana';
+  return `en ${Math.abs(diff)} días`;
+}
+
+function taskProjectStyle(project, name) {
+  const s = `${project || ''} ${name || ''}`.toLowerCase();
+  if (/retiro/.test(s)) return { bg: '#d93025', color: '#fff', label: 'R', full: project || 'Retiro' };
+  if (/instalaci/.test(s)) return { bg: '#1e8e3e', color: '#fff', label: 'I', full: project || 'Instalaciones' };
+  if (/mantenim/.test(s)) return { bg: '#1967d2', color: '#fff', label: 'M', full: project || 'Mantenimiento' };
+  if (/visita|t[eé]cnic|traslado|alarmad|averia|soporte|migraci/.test(s)) return { bg: '#f5a600', color: '#111827', label: 'VT', full: project || 'Visita Técnica' };
+  return { bg: '#1967d2', color: '#fff', label: (project || 'T').slice(0, 2).toUpperCase(), full: project || 'Tarea' };
+}
+
+function taskStageStyle(stage) {
+  const s = String(stage || '').toLowerCase();
+  if (/hecho|done|complet|finaliz/.test(s)) return { bg: '#e6f4ea', color: '#137333', border: '#a8dab5' };
+  if (/cancel/.test(s)) return { bg: '#fce8e6', color: '#c5221f', border: '#f5c2c0' };
+  if (/reprogram/.test(s)) return { bg: '#fef7e0', color: '#b06000', border: '#f8d27a' };
+  if (/program/.test(s)) return { bg: '#e8f0fe', color: '#1967d2', border: '#aecbfa' };
+  return { bg: '#f1f3f4', color: '#3c4043', border: '#dadce0' };
+}
+
+function buildTaskCardHtml(task, showRelativeDate) {
+  const proj = taskProjectStyle(task.project, task.name);
+  const st = taskStageStyle(task.stage);
+  const dateStr = formatOdooDate(task.date);
+  const rel = showRelativeDate ? daysAgoLabel(task.date || task.writeDate) : '';
+  const obs = [
+    task.obsReprog ? ['Reprog.', task.obsReprog] : null,
+    task.obsTech ? ['Técnica', task.obsTech] : null,
+    task.obsPlan ? ['Planif.', task.obsPlan] : null,
+    task.obsOpe ? ['Oper.', task.obsOpe] : null
+  ].filter(Boolean);
+  const tagsHtml = (task.tags || []).map(tg =>
+    `<span style="display:inline-block;font-size:10px;font-weight:700;padding:1px 6px;border-radius:6px;background:#e8f0fe;color:#1967d2;border:1px solid #d2e3fc;white-space:nowrap;">${escapeHtml(tg)}</span>`
+  ).join('');
+
+  return `<div data-task-id="${task.id}" title="Abrir tarea en Odoo" style="background:#f8f9fb;border:1px solid #e3e6eb;border-radius:10px;padding:9px 11px;margin-bottom:8px;cursor:pointer;transition:background .15s;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:5px;margin-bottom:5px;flex-wrap:wrap;">
+      <span title="${escapeHtml(proj.full)}" style="display:inline-block;padding:2px 8px;border-radius:999px;background:${proj.bg};color:${proj.color};font-size:10px;font-weight:800;letter-spacing:.3px;white-space:nowrap;">${escapeHtml(proj.label)}</span>
+      <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+        ${task.stage ? `<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:${st.bg};color:${st.color};border:1px solid ${st.border};font-size:10px;font-weight:700;white-space:nowrap;">${escapeHtml(task.stage)}</span>` : ''}
+        ${tagsHtml}
+      </div>
+    </div>
+    <div style="font-size:12px;font-weight:700;color:#202124;line-height:1.35;word-break:break-word;">${escapeHtml(task.name)}</div>
+    <div style="display:flex;flex-wrap:wrap;gap:5px 10px;margin-top:5px;font-size:11px;color:#5f6368;">
+      ${dateStr ? `<span>📅 <b>${escapeHtml(dateStr)}</b>${rel ? ` <span style="color:#1967d2;">(${escapeHtml(rel)})</span>` : ''}</span>` : ''}
+      ${task.horario ? `<span>🕒 ${escapeHtml(task.horario)}</span>` : ''}
+      ${task.subCode ? `<span>#️⃣ ${escapeHtml(task.subCode)}</span>` : ''}
+    </div>
+    ${(task.technician || task.encargado) ? `<div style="display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:4px;font-size:11px;color:#5f6368;">
+      ${task.technician ? `<span title="Jefe técnico (Técnico asignado)">👷 <b>Jefe:</b> ${escapeHtml(task.technician)}</span>` : ''}
+      ${task.encargado ? `<span title="Encargado de actividad">🔧 <b>Enc.:</b> ${escapeHtml(task.encargado)}</span>` : ''}
+    </div>` : ''}
+    ${obs.length ? `<div style="margin-top:6px;padding-top:5px;border-top:1px dashed #e3e6eb;font-size:11px;color:#3c4043;">
+      ${obs.slice(0, 2).map(([lbl, txt]) => {
+    const clean = String(txt).replace(/\s+/g, ' ').trim();
+    const short = clean.length > 130 ? clean.slice(0, 130) + '…' : clean;
+    return `<div title="${escapeHtml(clean)}" style="margin-top:2px;"><b style="color:#5f6368;">${lbl}:</b> ${escapeHtml(short)}</div>`;
+  }).join('')}
+    </div>` : ''}
+  </div>`;
+}
+
+function buildTasksTabHtml(tasksState) {
+  const label = 'font-size:11px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.4px;margin-bottom:6px;font-weight:700;display:flex;align-items:center;justify-content:space-between;';
+  if (!tasksState || tasksState.loading) {
+    return `<div style="display:flex;align-items:center;gap:10px;padding:18px 4px;color:#5f6368;font-size:12px;">
+      <div class="ucontact-spinner" style="width:18px;height:18px;border:2.5px solid #e0e0e0;border-top-color:#009ddf;border-radius:50%;flex-shrink:0;"></div>
+      <span>Cargando tareas de Odoo...</span>
+    </div>`;
+  }
+  if (tasksState.error) {
+    return `<div style="padding:14px 10px;text-align:center;color:#d93025;font-size:12px;">
+      No se pudieron cargar las tareas: ${escapeHtml(tasksState.error)}
+    </div>`;
+  }
+
+  const inProg = tasksState.inProgress || [];
+  const proc = tasksState.processed || [];
+  const latestProc = proc[0] || null;
+  const olderProc = proc.slice(1, 5);
+
+  return `
+    <div style="padding-top:10px;">
+      <div style="${label}">
+        <span>Tareas en proceso</span>
+        <span style="padding:1px 7px;border-radius:999px;background:${inProg.length ? '#e8f0fe' : '#f1f3f4'};color:${inProg.length ? '#1967d2' : '#9aa0a6'};font-size:10px;">${inProg.length}</span>
+      </div>
+      ${inProg.length
+      ? inProg.map(t => buildTaskCardHtml(t, false)).join('')
+      : `<div style="font-size:12px;color:#9aa0a6;background:#f8f9fb;border:1px dashed #e3e6eb;border-radius:8px;padding:10px;text-align:center;margin-bottom:10px;">Sin tareas en proceso</div>`}
+    </div>
+
+    <div style="padding-top:10px;border-top:1px solid #f1f3f4;">
+      <div style="${label}">
+        <span>Última tarea procesada</span>
+      </div>
+      ${latestProc
+      ? buildTaskCardHtml(latestProc, true)
+      : `<div style="font-size:12px;color:#9aa0a6;background:#f8f9fb;border:1px dashed #e3e6eb;border-radius:8px;padding:10px;text-align:center;">Sin tareas procesadas</div>`}
+      ${olderProc.length ? `
+        <button type="button" class="ucontact-older-tasks-btn" style="width:100%;background:#fff;border:1px solid #dadce0;border-radius:8px;padding:6px 10px;font-size:11px;font-weight:600;color:#1967d2;cursor:pointer;margin-top:2px;">
+          Ver anteriores (${olderProc.length})
+        </button>
+        <div class="ucontact-older-tasks-list" style="display:none;margin-top:8px;">
+          ${olderProc.map(t => buildTaskCardHtml(t, true)).join('')}
+        </div>` : ''}
+    </div>
+  `;
+}
+
+function bindTaskCardClicks(container) {
+  container.querySelectorAll('[data-task-id]').forEach(row => {
+    row.addEventListener('mouseenter', () => { row.style.background = '#eef1f5'; });
+    row.addEventListener('mouseleave', () => { row.style.background = '#f8f9fb'; });
+    row.addEventListener('click', () => {
+      chrome.runtime.sendMessage({ action: 'openInOdoo', model: 'project.task', id: parseInt(row.dataset.taskId, 10), viewType: 'form' });
+    });
+  });
+  const olderBtn = container.querySelector('.ucontact-older-tasks-btn');
+  const olderList = container.querySelector('.ucontact-older-tasks-list');
+  if (olderBtn && olderList) {
+    olderBtn.addEventListener('click', () => {
+      const open = olderList.style.display !== 'none';
+      olderList.style.display = open ? 'none' : 'block';
+      olderBtn.textContent = open ? `Ver anteriores (${olderList.querySelectorAll('[data-task-id]').length})` : 'Ocultar anteriores';
+    });
+  }
+}
+
+function ticketStageStyle(stage) {
+  const s = String(stage || '').toLowerCase();
+  if (/solucionad|resuelt|hecho|done/.test(s)) return { bg: '#e6f4ea', color: '#137333', border: '#a8dab5' };
+  if (/finalizad|cerrad|closed/.test(s)) return { bg: '#f1f3f4', color: '#3c4043', border: '#dadce0' };
+  if (/cancel/.test(s)) return { bg: '#fce8e6', color: '#c5221f', border: '#f5c2c0' };
+  if (/proceso|atend/.test(s)) return { bg: '#fef7e0', color: '#b06000', border: '#f8d27a' };
+  return { bg: '#e8f0fe', color: '#1967d2', border: '#aecbfa' };
+}
+
+function buildTicketCardHtml(ticket, showRelativeDate, accent = '#7b1fa2', fallbackTeam = 'Mesa de Ayuda', isNocMode = false) {
+  const st = ticketStageStyle(ticket.stage);
+  const dateStr = formatOdooDateTime(ticket.createDate || ticket.date);
+  const rel = showRelativeDate ? daysAgoLabel(ticket.createDate || ticket.date || ticket.writeDate) : '';
+  const descClean = htmlToText(ticket.description);
+  const descShort = descClean.length > 140 ? descClean.slice(0, 140) + '…' : descClean;
+  const actDate = ticket.activityDate ? daysAgoLabel(ticket.activityDate) : '';
+
+  const subHeader = isNocMode
+    ? ((ticket.motivo || ticket.affectedCount) ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:2px;">
+        <div style="font-size:10px;font-weight:700;color:${accent};text-transform:uppercase;letter-spacing:.3px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(ticket.motivo || '')}</div>
+        ${ticket.affectedCount ? `<span title="Clientes afectados en esta incidencia" style="flex-shrink:0;padding:1px 6px;border-radius:999px;background:${ticket.affectedCount > 1 ? '#fff3e0' : '#f1f3f4'};color:${ticket.affectedCount > 1 ? '#e65100' : '#5f6368'};border:1px solid ${ticket.affectedCount > 1 ? '#ffcc80' : '#dadce0'};font-size:10px;font-weight:700;white-space:nowrap;">👥 ${Number(ticket.affectedCount).toLocaleString('es-PE')} ${ticket.affectedCount === 1 ? 'afectado' : 'afectados'}</span>` : ''}
+      </div>` : '')
+    : (ticket.motivo ? `<div style="font-size:10px;font-weight:700;color:${accent};text-transform:uppercase;letter-spacing:.3px;margin-bottom:2px;">${escapeHtml(ticket.motivo)}</div>` : '');
+
+  const nocObsEntries = isNocMode ? [
+    ticket.obsAacc ? ['Obs. AACC', htmlToText(ticket.obsAacc)] : null,
+    ticket.obsNoc ? ['Observación', htmlToText(ticket.obsNoc)] : null
+  ].filter(e => e && e[1]) : [];
+
+  const obsHtml = isNocMode
+    ? (nocObsEntries.length
+      ? `<div style="margin-top:6px;padding-top:5px;border-top:1px dashed #e3e6eb;font-size:11px;color:#3c4043;display:flex;flex-direction:column;gap:3px;">
+          ${nocObsEntries.map(([lbl, txt]) => {
+        const short = txt.length > 140 ? txt.slice(0, 140) + '…' : txt;
+        return `<div title="${escapeHtml(txt)}"><b style="color:#5f6368;">${lbl}:</b> ${escapeHtml(short)}</div>`;
+      }).join('')}
+        </div>`
+      : (descShort ? `<div title="${escapeHtml(descClean)}" style="margin-top:6px;padding-top:5px;border-top:1px dashed #e3e6eb;font-size:11px;color:#3c4043;">${escapeHtml(descShort)}</div>` : ''))
+    : (descShort ? `<div title="${escapeHtml(descClean)}" style="margin-top:6px;padding-top:5px;border-top:1px dashed #e3e6eb;font-size:11px;color:#3c4043;">${escapeHtml(descShort)}</div>` : '');
+
+  return `<div data-ticket-id="${ticket.id}" title="Abrir en Odoo" style="background:#f8f9fb;border:1px solid #e3e6eb;border-radius:10px;padding:9px 11px;margin-bottom:8px;cursor:pointer;transition:background .15s;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+      <span style="display:inline-block;padding:2px 7px;border-radius:999px;background:${accent};color:#fff;font-size:10px;font-weight:700;max-width:58%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(ticket.team || fallbackTeam)}</span>
+      ${ticket.stage ? `<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:${st.bg};color:${st.color};border:1px solid ${st.border};font-size:10px;font-weight:700;white-space:nowrap;">${escapeHtml(ticket.stage)}</span>` : ''}
+    </div>
+    ${subHeader}
+    <div style="font-size:12px;font-weight:700;color:#202124;line-height:1.35;word-break:break-word;">${escapeHtml(ticket.name)}</div>
+    ${ticket.activity ? `<div style="margin-top:5px;padding:4px 8px;border-radius:6px;background:#fef7e0;border:1px solid #f8d27a;color:#9a5200;font-size:11px;font-weight:600;">⏰ ${actDate ? `${escapeHtml(actDate)}: ` : ''}${escapeHtml(ticket.activity)}</div>` : ''}
+    <div style="display:flex;flex-wrap:wrap;gap:5px 10px;margin-top:5px;font-size:11px;color:#5f6368;">
+      ${dateStr ? `<span>📅 <b>${escapeHtml(dateStr)}</b>${rel ? ` <span style="color:${accent};">(${escapeHtml(rel)})</span>` : ''}</span>` : ''}
+      ${ticket.assignee ? `<span>👤 ${escapeHtml(ticket.assignee)}</span>` : ''}
+      ${isNocMode && ticket.canal ? `<span>📞 ${escapeHtml(ticket.canal)}</span>` : ''}
+    </div>
+    ${(ticket.diagnostico || ticket.solucion) ? `<div style="margin-top:5px;font-size:11px;color:#3c4043;display:flex;flex-direction:column;gap:2px;">
+      ${ticket.diagnostico ? `<div><b style="color:#5f6368;">Diagnóstico:</b> ${escapeHtml(ticket.diagnostico)}</div>` : ''}
+      ${ticket.solucion ? `<div><b style="color:#5f6368;">Solución:</b> ${escapeHtml(ticket.solucion)}</div>` : ''}
+    </div>` : ''}
+    ${(ticket.router || ticket.ponLog || ticket.nameMk) ? `<div style="display:flex;flex-wrap:wrap;gap:4px 8px;margin-top:4px;font-size:10px;color:#5f6368;">
+      ${ticket.router ? `<span>🌐 <b>${escapeHtml(ticket.router)}</b></span>` : ''}
+      ${ticket.ponLog ? `<span>🔌 ${escapeHtml(ticket.ponLog)}</span>` : ''}
+      ${ticket.nameMk ? `<span>🏷️ ${escapeHtml(ticket.nameMk)}</span>` : ''}
+    </div>` : ''}
+    ${obsHtml}
+  </div>`;
+}
+
+function buildTicketsTabHtml(ticketsState, opts = {}) {
+  const accent = opts.accent || '#7b1fa2';
+  const softBg = opts.softBg || '#f3e5f5';
+  const loadingText = opts.loadingText || 'Cargando tickets de Odoo...';
+  const errorPrefix = opts.errorPrefix || 'No se pudieron cargar los tickets: ';
+  const inProgTitle = opts.inProgTitle || 'Tickets en proceso';
+  const emptyInProg = opts.emptyInProg || 'Sin tickets en proceso';
+  const procTitle = opts.procTitle || 'Último ticket procesado';
+  const emptyProc = opts.emptyProc || 'Sin tickets procesados';
+  const fallbackTeam = opts.fallbackTeam || 'Mesa de Ayuda';
+  const isNocMode = !!opts.isNoc;
+
+  const label = 'font-size:11px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.4px;margin-bottom:6px;font-weight:700;display:flex;align-items:center;justify-content:space-between;';
+  if (!ticketsState || ticketsState.loading) {
+    return `<div style="display:flex;align-items:center;gap:10px;padding:18px 4px;color:#5f6368;font-size:12px;">
+      <div class="ucontact-spinner" style="width:18px;height:18px;border:2.5px solid #e0e0e0;border-top-color:${accent};border-radius:50%;flex-shrink:0;"></div>
+      <span>${loadingText}</span>
+    </div>`;
+  }
+  if (ticketsState.error) {
+    return `<div style="padding:14px 10px;text-align:center;color:#d93025;font-size:12px;">
+      ${errorPrefix}${escapeHtml(ticketsState.error)}
+    </div>`;
+  }
+
+  const inProg = ticketsState.inProgress || [];
+  const proc = ticketsState.processed || [];
+  const latestProc = proc[0] || null;
+  const olderProc = proc.slice(1, 5);
+
+  return `
+    <div style="padding-top:10px;">
+      <div style="${label}">
+        <span>${inProgTitle}</span>
+        <span style="padding:1px 7px;border-radius:999px;background:${inProg.length ? softBg : '#f1f3f4'};color:${inProg.length ? accent : '#9aa0a6'};font-size:10px;">${inProg.length}</span>
+      </div>
+      ${inProg.length
+      ? inProg.map(t => buildTicketCardHtml(t, false, accent, fallbackTeam, isNocMode)).join('')
+      : `<div style="font-size:12px;color:#9aa0a6;background:#f8f9fb;border:1px dashed #e3e6eb;border-radius:8px;padding:10px;text-align:center;margin-bottom:10px;">${emptyInProg}</div>`}
+    </div>
+
+    <div style="padding-top:10px;border-top:1px solid #f1f3f4;">
+      <div style="${label}">
+        <span>${procTitle}</span>
+      </div>
+      ${latestProc
+      ? buildTicketCardHtml(latestProc, true, accent, fallbackTeam, isNocMode)
+      : `<div style="font-size:12px;color:#9aa0a6;background:#f8f9fb;border:1px dashed #e3e6eb;border-radius:8px;padding:10px;text-align:center;">${emptyProc}</div>`}
+      ${olderProc.length ? `
+        <button type="button" class="ucontact-older-tickets-btn" style="width:100%;background:#fff;border:1px solid #dadce0;border-radius:8px;padding:6px 10px;font-size:11px;font-weight:600;color:${accent};cursor:pointer;margin-top:2px;">
+          Ver anteriores (${olderProc.length})
+        </button>
+        <div class="ucontact-older-tickets-list" style="display:none;margin-top:8px;">
+          ${olderProc.map(t => buildTicketCardHtml(t, true, accent, fallbackTeam, isNocMode)).join('')}
+        </div>` : ''}
+    </div>
+  `;
+}
+
+function bindTicketCardClicks(container) {
+  container.querySelectorAll('[data-ticket-id]').forEach(row => {
+    row.addEventListener('mouseenter', () => { row.style.background = '#eef1f5'; });
+    row.addEventListener('mouseleave', () => { row.style.background = '#f8f9fb'; });
+    row.addEventListener('click', () => {
+      chrome.runtime.sendMessage({ action: 'openInOdoo', model: 'helpdesk.ticket', id: parseInt(row.dataset.ticketId, 10), viewType: 'form' });
+    });
+  });
+  const olderBtn = container.querySelector('.ucontact-older-tickets-btn');
+  const olderList = container.querySelector('.ucontact-older-tickets-list');
+  if (olderBtn && olderList) {
+    olderBtn.addEventListener('click', () => {
+      const open = olderList.style.display !== 'none';
+      olderList.style.display = open ? 'none' : 'block';
+      olderBtn.textContent = open ? `Ver anteriores (${olderList.querySelectorAll('[data-ticket-id]').length})` : 'Ocultar anteriores';
+    });
+  }
 }
 
 function showCustomerPopup(contacts, number, anchorRect) {
@@ -922,23 +1287,171 @@ function showCustomerPopup(contacts, number, anchorRect) {
     const popup = document.createElement('div');
     popup.className = 'ucontact-odoo-popup';
     popup.style.cssText = `
-      position: fixed; z-index: 2147483647; width: 340px; max-height: calc(100vh - 40px);
+      position: fixed; z-index: 2147483647; width: min(340px, calc(100vw - 24px)); max-height: calc(100vh - 40px);
+      display: flex; flex-direction: column;
       background: #fff; border-radius: 10px; border-top: 3px solid ${hasDebt ? '#d93025' : '#1e8e3e'};
       box-shadow: 0 6px 24px rgba(0,0,0,.16);
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       font-size: 13px; color: #202124; line-height: 1.4;
-      overflow-y: auto; overflow-x: hidden; animation: ucontactPopupIn .2s ease-out;
+      overflow: hidden; animation: ucontactPopupIn .2s ease-out;
     `;
 
+    const tabBtnBase = 'position:relative;flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:6px 4px;border:none;border-bottom:2px solid transparent;background:transparent;font-family:inherit;font-size:10px;font-weight:700;color:#5f6368;cursor:pointer;white-space:nowrap;transition:color .15s,border-color .15s,background .15s;';
+    const badgeBase = 'display:none;position:absolute;top:2px;right:6px;min-width:15px;height:15px;padding:0 4px;border-radius:999px;color:#fff;font-size:9px;font-weight:700;line-height:15px;text-align:center;';
+
     popup.innerHTML = `
-      <div class="ucontact-popup-header" style="cursor:move;user-select:none;padding:14px 16px 10px;display:flex;gap:8px;align-items:flex-start;">
+      <div class="ucontact-popup-header" style="flex-shrink:0;cursor:move;user-select:none;padding:12px 16px 8px;display:flex;gap:8px;align-items:flex-start;">
         <div style="flex:1;min-width:0;">${buildContactHeaderHtml(contact)}</div>
         <button class="ucontact-popup-close" title="Cerrar" style="background:none;border:none;color:#9aa0a6;font-size:16px;cursor:pointer;padding:0 2px;line-height:1;">✕</button>
       </div>
-      <div style="padding:0 16px 14px;">
-        ${buildContactBodyHtml(contact)}
+      <div class="ucontact-popup-tabs" style="flex-shrink:0;display:flex;border-top:1px solid #eef0f3;border-bottom:1px solid #e3e6eb;background:#f8f9fb;padding:0 4px;">
+        <button type="button" class="ucontact-tab-btn" data-tab="billing" style="${tabBtnBase}">
+          <span style="font-size:13px;line-height:1;">💳</span><span>Fact.</span>
+        </button>
+        <button type="button" class="ucontact-tab-btn" data-tab="tasks" style="${tabBtnBase}">
+          <span style="font-size:13px;line-height:1;">🛠️</span><span>Tareas</span>
+          <span class="ucontact-tab-badge" data-badge="tasks" style="${badgeBase}background:#1967d2;"></span>
+        </button>
+        <button type="button" class="ucontact-tab-btn" data-tab="tickets" style="${tabBtnBase}">
+          <span style="font-size:13px;line-height:1;">🛟</span><span>Tickets</span>
+          <span class="ucontact-tab-badge" data-badge="tickets" style="${badgeBase}background:#7b1fa2;"></span>
+        </button>
+        <button type="button" class="ucontact-tab-btn" data-tab="noc" style="${tabBtnBase}">
+          <span style="font-size:13px;line-height:1;">📞</span><span>NOC</span>
+          <span class="ucontact-tab-badge" data-badge="noc" style="${badgeBase}background:#e65100;"></span>
+        </button>
+      </div>
+      <div class="ucontact-popup-body" style="flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:0 16px 14px;">
+        <div class="ucontact-tab-panel" data-panel="billing">${buildContactBodyHtml(contact)}</div>
+        <div class="ucontact-tab-panel" data-panel="tasks" style="display:none;"></div>
+        <div class="ucontact-tab-panel" data-panel="tickets" style="display:none;"></div>
+        <div class="ucontact-tab-panel" data-panel="noc" style="display:none;"></div>
       </div>
     `;
+
+    let activeTab = 'billing';
+    let tasksState = contact._tasksCache || { loading: true };
+    let ticketsState = contact._ticketsCache || { loading: true };
+    let nocState = contact._nocCache || { loading: true };
+
+    const tabAccents = { billing: '#1967d2', tasks: '#1967d2', tickets: '#7b1fa2', noc: '#e65100' };
+    const updateTabStyles = () => {
+      popup.querySelectorAll('.ucontact-tab-btn').forEach(btn => {
+        const on = btn.dataset.tab === activeTab;
+        const accent = tabAccents[btn.dataset.tab] || '#1967d2';
+        btn.style.color = on ? accent : '#5f6368';
+        btn.style.borderBottomColor = on ? accent : 'transparent';
+        btn.style.background = on ? '#fff' : 'transparent';
+      });
+      popup.querySelectorAll('.ucontact-tab-panel').forEach(p => {
+        p.style.display = p.dataset.panel === activeTab ? 'block' : 'none';
+      });
+    };
+
+    const setBadge = (name, state) => {
+      const badge = popup.querySelector(`[data-badge="${name}"]`);
+      if (!badge) return;
+      const count = state && !state.loading && !state.error ? (state.totalInProgress || 0) : 0;
+      if (count > 0) {
+        badge.textContent = String(count);
+        badge.style.display = 'inline-block';
+      } else {
+        badge.style.display = 'none';
+      }
+    };
+
+    const renderTasksPanel = () => {
+      const panel = popup.querySelector('[data-panel="tasks"]');
+      if (!panel) return;
+      panel.innerHTML = buildTasksTabHtml(tasksState);
+      bindTaskCardClicks(panel);
+      setBadge('tasks', tasksState);
+    };
+
+    const renderTicketsPanel = () => {
+      const panel = popup.querySelector('[data-panel="tickets"]');
+      if (!panel) return;
+      panel.innerHTML = buildTicketsTabHtml(ticketsState);
+      bindTicketCardClicks(panel);
+      setBadge('tickets', ticketsState);
+    };
+
+    const renderNocPanel = () => {
+      const panel = popup.querySelector('[data-panel="noc"]');
+      if (!panel) return;
+      panel.innerHTML = buildTicketsTabHtml(nocState, {
+        isNoc: true,
+        accent: '#e65100',
+        softBg: '#fff3e0',
+        loadingText: 'Cargando incidencias NOC...',
+        errorPrefix: 'No se pudieron cargar incidencias NOC: ',
+        inProgTitle: 'Incidencias NOC en proceso',
+        emptyInProg: 'Sin incidencias NOC en proceso',
+        procTitle: 'Última incidencia procesada',
+        emptyProc: 'Sin incidencias NOC procesadas',
+        fallbackTeam: 'NOC'
+      });
+      bindTicketCardClicks(panel);
+      setBadge('noc', nocState);
+    };
+
+    popup.querySelectorAll('.ucontact-tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        activeTab = btn.dataset.tab;
+        updateTabStyles();
+        if (activeTab === 'tasks') renderTasksPanel();
+        if (activeTab === 'tickets') renderTicketsPanel();
+        if (activeTab === 'noc') renderNocPanel();
+      });
+    });
+
+    updateTabStyles();
+
+    const commercialId = Array.isArray(contact.commercial_partner_id) ? contact.commercial_partner_id[0] : contact.id;
+
+    // Carga tareas y tickets/NOC en segundo plano para mostrar los badges sin demorar Facturación
+    if (contact._tasksCache) {
+      renderTasksPanel();
+    } else {
+      chrome.runtime.sendMessage({ action: 'fetchPartnerTasks', partnerId: contact.id, commercialPartnerId: commercialId }).then((res) => {
+        tasksState = res || { error: 'Sin respuesta' };
+        contact._tasksCache = tasksState;
+        if (popup.isConnected) renderTasksPanel();
+      }).catch(() => {
+        tasksState = { error: 'No se pudo consultar Odoo' };
+        if (popup.isConnected) renderTasksPanel();
+      });
+    }
+
+    if (contact._ticketsCache && contact._nocCache) {
+      renderTicketsPanel();
+      renderNocPanel();
+    } else {
+      chrome.runtime.sendMessage({ action: 'fetchPartnerTickets', partnerId: contact.id, commercialPartnerId: commercialId }).then((res) => {
+        if (!res || res.error) {
+          const err = { error: res?.error || 'Sin respuesta' };
+          ticketsState = err;
+          nocState = err;
+        } else {
+          ticketsState = res;
+          nocState = res.noc || { inProgress: [], processed: [], totalInProgress: 0 };
+        }
+        contact._ticketsCache = ticketsState;
+        contact._nocCache = nocState;
+        if (popup.isConnected) {
+          renderTicketsPanel();
+          renderNocPanel();
+        }
+      }).catch(() => {
+        const err = { error: 'No se pudo consultar Odoo' };
+        ticketsState = err;
+        nocState = err;
+        if (popup.isConnected) {
+          renderTicketsPanel();
+          renderNocPanel();
+        }
+      });
+    }
 
     popup.querySelector('.ucontact-popup-close').addEventListener('click', (e) => {
       e.stopPropagation();

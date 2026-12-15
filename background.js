@@ -464,20 +464,23 @@ async function modelFields(config, model) {
 async function readSubscriptionRecords(config, model, ids) {
   const meta = await modelFields(config, model);
   if (!meta || !ids.length) return {};
-  const wanted = ['code', 'name', 'stage_id', 'close_reason_id', 'x_studio_subs_order', 'subscription_state', 'start_date', 'x_studio_fecha_suspension', 'partner_shipping_id', 'partner_id'].filter(f => meta[f]);
+  const stateField = Object.keys(meta).find(f => /^estado\s*sus/i.test(meta[f].string || ''));
+  const wanted = ['x_code', 'code', 'name', 'stage_id', 'close_reason_id', 'x_studio_subs_order', 'subscription_state', 'start_date', 'x_studio_fecha_suspension', 'partner_shipping_id', 'partner_id', 'x_studio_nro_suscripcion', 'client_order_ref', stateField]
+    .filter((f, idx, arr) => f && meta[f] && arr.indexOf(f) === idx);
   const data = await odooCall(config, model, 'read', [ids], { fields: wanted });
   const show = (f, v) => {
-    if (v === false || v == null) return '';
+    if (!f || v === false || v == null) return '';
     if (Array.isArray(v)) return String(v[1] ?? '');
     if (meta[f]?.type === 'selection') return (meta[f].selection || []).find(([k]) => k === v)?.[1] || String(v);
     return String(v);
   };
   const out = {};
   (data.result || []).forEach(r => {
+    const code = show('x_code', r.x_code) || show('code', r.code) || show('x_studio_nro_suscripcion', r.x_studio_nro_suscripcion) || show('client_order_ref', r.client_order_ref) || show('name', r.name);
     out[r.id] = {
       subOrder: show('x_studio_subs_order', r.x_studio_subs_order),
-      code: show('code', r.code),
-      state: show('stage_id', r.stage_id) || show('subscription_state', r.subscription_state),
+      code,
+      state: (stateField && show(stateField, r[stateField])) || show('stage_id', r.stage_id) || show('subscription_state', r.subscription_state),
       reason: show('close_reason_id', r.close_reason_id),
       orderId: model === 'sale.order' ? r.id : null,
       subscriptionId: model === 'sale.subscription' ? r.id : null,
@@ -488,6 +491,63 @@ async function readSubscriptionRecords(config, model, ids) {
   });
   console.log('[Odoo Subscriptions]', model, 'valores leídos:', JSON.stringify(data.result || data.error));
   return out;
+}
+
+// Trae las suscripciones del cliente (para mostrarlas también cuando tiene deuda S/ 0.00)
+async function fetchPartnerSubscriptions(config, partnerId, commercialPartnerId) {
+  try {
+    const targetId = commercialPartnerId || partnerId;
+    const partnerDomain = targetId && partnerId && targetId !== partnerId
+      ? ['|', ['partner_id', 'child_of', targetId], ['partner_id', '=', partnerId]]
+      : [['partner_id', 'child_of', targetId || partnerId]];
+
+    const subMeta = await modelFields(config, 'sale.subscription');
+    let list = [];
+
+    if (subMeta) {
+      const found = await odooCall(config, 'sale.subscription', 'search_read', [partnerDomain], { fields: ['id'], limit: 20, order: 'id desc' });
+      const ids = (found.result || []).map(r => r.id);
+      if (ids.length) {
+        const subs = await readSubscriptionRecords(config, 'sale.subscription', ids);
+        const soFields = await modelFields(config, 'sale.order');
+        const solFields = await modelFields(config, 'sale.order.line');
+        if (solFields?.subscription_id && (soFields?.x_studio_subs_order || soFields?.partner_shipping_id)) {
+          const fields = ['x_studio_subs_order', 'partner_shipping_id', 'partner_id'].filter(f => soFields[f]);
+          for (const id of ids) {
+            if (!subs[id] || (subs[id].subOrder && subs[id].address)) continue;
+            const so = await odooCall(config, 'sale.order', 'search_read',
+              [[['order_line.subscription_id', '=', id], ['state', '!=', 'cancel']]], { fields, limit: 1, order: 'id desc' });
+            const r = so.result?.[0];
+            if (!r) continue;
+            if (!subs[id].subOrder && r.x_studio_subs_order !== undefined && r.x_studio_subs_order !== false) subs[id].subOrder = String(r.x_studio_subs_order);
+            if (!subs[id].address) subs[id].address = shippingAddress(r.partner_shipping_id, m2oId(r.partner_id));
+          }
+        }
+        list = ids.map(id => subs[id]).filter(Boolean);
+      }
+    } else {
+      const soMeta = await modelFields(config, 'sale.order');
+      if (soMeta) {
+        const domain = [...partnerDomain, ['state', '!=', 'cancel']];
+        if (soMeta.is_subscription) domain.push(['is_subscription', '=', true]);
+        else if (soMeta.subscription_state) domain.push(['subscription_state', '!=', false]);
+        const found = await odooCall(config, 'sale.order', 'search_read', [domain], { fields: ['id'], limit: 20, order: 'id desc' });
+        const ids = (found.result || []).map(r => r.id);
+        if (ids.length) {
+          const orders = await readSubscriptionRecords(config, 'sale.order', ids);
+          list = ids.map(id => orders[id]).filter(Boolean);
+        }
+      }
+    }
+
+    const subNum = s => { const n = parseInt(s?.subOrder, 10); return Number.isNaN(n) ? Infinity : n; };
+    list.sort((a, b) => (subNum(a) - subNum(b)) || ((b.subscriptionId || b.orderId || 0) - (a.subscriptionId || a.orderId || 0)));
+    console.log('[Odoo Subscriptions] Partner', targetId, '→', list.length, 'suscripciones');
+    return list;
+  } catch (e) {
+    console.error('[Odoo Subscriptions] Partner fetch error:', e);
+    return [];
+  }
 }
 
 async function attachSubscriptions(config, invoices, subIdsByMove, saleLinesByMove) {
@@ -639,15 +699,18 @@ async function lookupViaJsonRpc(config, cleanNumber) {
       const top = valid.slice(0, 2);
       valid.forEach(c => { c._hasInvoices = !!invCount[m2oId(c.commercial_partner_id) || c.id]; });
       await Promise.all(top.map(async (c) => {
-        const [orders, debt, lastInvoices] = await Promise.all([
+        const commId = m2oId(c.commercial_partner_id) || c.id;
+        const [orders, debt, lastInvoices, subscriptions] = await Promise.all([
           fetchSaleOrders(config, session, c.id).catch(e => { console.error('[Odoo] Orders error:', e); return []; }),
-          fetchDebt(config, session, m2oId(c.commercial_partner_id) || c.id).catch(e => { console.error('[Odoo] Debt error:', e); return { invoiceCount: 0, totalDebt: 0 }; }),
-          fetchLastInvoices(config, session, m2oId(c.commercial_partner_id) || c.id).catch(e => { console.error('[Odoo] Last invoices error:', e); return []; })
+          fetchDebt(config, session, commId).catch(e => { console.error('[Odoo] Debt error:', e); return { invoiceCount: 0, totalDebt: 0 }; }),
+          fetchLastInvoices(config, session, commId).catch(e => { console.error('[Odoo] Last invoices error:', e); return []; }),
+          fetchPartnerSubscriptions(config, c.id, commId).catch(e => { console.error('[Odoo] Subscriptions error:', e); return []; })
         ]);
         c._saleOrders = orders || [];
         c._debt = debt || { invoiceCount: 0, totalDebt: 0 };
         c._invoicesError = lastInvoices?.error || null;
         c._lastInvoices = Array.isArray(lastInvoices) ? lastInvoices : [];
+        c._subscriptions = Array.isArray(subscriptions) ? subscriptions : [];
       }));
       return valid;
     }
@@ -802,8 +865,314 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'callState': sendResponse(state); return true;
     case 'openInOdoo': openInOdoo(msg.model, msg.id, msg.viewType); return true;
     case 'openSubscription': openSubscription(msg.model, msg.id); return true;
+    case 'fetchPartnerTasks': (async () => { sendResponse(await fetchPartnerTasks(msg.partnerId, msg.commercialPartnerId)); })(); return true;
+    case 'fetchPartnerTickets': (async () => { sendResponse(await fetchPartnerTickets(msg.partnerId, msg.commercialPartnerId)); })(); return true;
   }
 });
+
+async function fetchPartnerTickets(partnerId, commercialPartnerId) {
+  try {
+    const config = await getConfig();
+    if (!config.odooUrl || !config.odooDb) return { error: 'Odoo no configurado' };
+    const auth = await authenticateOdoo(config);
+    if (!auth) return { error: state.lastAuthError || 'No se pudo iniciar sesión en Odoo' };
+
+    const meta = await modelFields(config, 'helpdesk.ticket');
+    if (!meta) return { error: 'Sin acceso a tickets (helpdesk.ticket)' };
+
+    const findField = (re, excludeTypes = []) =>
+      Object.keys(meta).find(f => !excludeTypes.includes(meta[f].type) && re.test(meta[f].string || ''));
+
+    const fNumber = findField(/nro\.?\s*(?:de\s*)?ticket/i, ['boolean']) || (meta.ticket_ref ? 'ticket_ref' : null);
+    const fCanal = findField(/^canal$/i, ['boolean']);
+    const fPersonal = findField(/^personal$/i, ['boolean']) || findField(/^asesor$/i, ['boolean']);
+    const fFechaAtencion = findField(/fecha\s*de\s*atenci/i, ['boolean']);
+    const fAddr = findField(/nombre\s*direcci/i, ['boolean']);
+    const fDistrict = findField(/^distrito$/i, ['boolean']);
+    const fTipoOp = findField(/tipo\s*operaci/i, ['boolean']);
+    const fMotivo = findField(/^(?:tipo|motivo|categor[ií]a)$/i, ['boolean']) || (meta.ticket_type_id ? 'ticket_type_id' : null);
+    const fDiag = meta.x_studio_diagnostico_noc_id ? 'x_studio_diagnostico_noc_id' : findField(/^diagn[oó]stico$/i, ['boolean']);
+    const fSolucion = findField(/^soluci[oó]n$/i, ['boolean']);
+    const fObsAacc = meta.x_studio_observacion_aacc ? 'x_studio_observacion_aacc' : findField(/observaci[oó]n\s*aacc/i, ['boolean']);
+    const fObsNoc = meta.x_studio_observacion_noc ? 'x_studio_observacion_noc' : findField(/^observaci[oó]n$/i, ['boolean']);
+    const fObs = findField(/detalle|observaci[oó]n/i, ['boolean', 'one2many', 'many2many']);
+
+    const fields = [
+      'name', 'team_id', 'stage_id', 'user_id', 'partner_id',
+      'create_date', 'write_date', 'close_date', 'description',
+      'ticket_ref', 'ticket_type_id', 'activity_summary', 'activity_date_deadline',
+      fNumber, fCanal, fPersonal, fFechaAtencion, fAddr, fDistrict, fTipoOp, fMotivo, fDiag, fSolucion, fObsAacc, fObsNoc, fObs
+    ].filter((f, idx, arr) => f && meta[f] && arr.indexOf(f) === idx);
+
+    const targetId = commercialPartnerId || partnerId;
+    const partnerIds = [...new Set([partnerId, commercialPartnerId].filter(Boolean))];
+    const domain = targetId && partnerId && targetId !== partnerId
+      ? ['|', ['partner_id', 'child_of', targetId], ['partner_id', '=', partnerId]]
+      : [['partner_id', 'child_of', targetId || partnerId]];
+
+    // 1) Tickets directos del cliente + 2) Tickets NOC donde figura en x_detalle_de_ticket (en paralelo)
+    const fetchDirect = odooCall(config, 'helpdesk.ticket', 'search_read', [domain], {
+      fields, limit: 25, order: 'write_date desc, id desc'
+    });
+
+    const fetchFromDetail = (async () => {
+      try {
+        const dMeta = await modelFields(config, 'x_detalle_de_ticket');
+        if (!dMeta) return { ids: [], byTicket: {} };
+        const dPartner = dMeta.x_studio_partner_id ? 'x_studio_partner_id'
+          : Object.keys(dMeta).find(f => dMeta[f].type === 'many2one' && dMeta[f].relation === 'res.partner');
+        const dTicket = dMeta.x_studio_helpdesk_id ? 'x_studio_helpdesk_id'
+          : Object.keys(dMeta).find(f => dMeta[f].type === 'many2one' && dMeta[f].relation === 'helpdesk.ticket');
+        if (!dPartner || !dTicket) {
+          console.log('[Odoo NOC Detalle] Campos no encontrados en x_detalle_de_ticket:', { dPartner, dTicket });
+          return { ids: [], byTicket: {} };
+        }
+        const findD = (re) => Object.keys(dMeta).find(f => dMeta[f].type !== 'boolean' && re.test(dMeta[f].string || ''));
+        const fOp = findD(/^operaci[oó]n$/i);
+        const fFechaOp = findD(/fecha\s*de\s*operaci/i);
+        const fRouter = findD(/^router$/i);
+        const fPon = findD(/pon\s*log/i);
+        const fNameMk = findD(/name\s*mk/i);
+        const dFields = [dTicket, fOp, fFechaOp, fRouter, fPon, fNameMk].filter((f, i, a) => f && dMeta[f] && a.indexOf(f) === i);
+
+        // Búsqueda indexada por ID exacto (x_detalle_de_ticket tiene >2.7M filas)
+        const dRes = await odooCall(config, 'x_detalle_de_ticket', 'search_read',
+          [[[dPartner, 'in', partnerIds]]], { fields: dFields, limit: 20, order: 'id desc' });
+        if (dRes.error) {
+          console.log('[Odoo NOC Detalle] Error:', dRes.error.message);
+          return { ids: [], byTicket: {} };
+        }
+        const showD = (f, v) => {
+          if (!f || v === false || v == null) return '';
+          if (Array.isArray(v)) return String(v[1] ?? '').trim();
+          if (dMeta[f]?.type === 'selection') return (dMeta[f].selection || []).find(([k]) => k === v)?.[1] || String(v);
+          return String(v).trim();
+        };
+        const byTicket = {};
+        const ids = [];
+        for (const r of (dRes.result || [])) {
+          const tid = m2oId(r[dTicket]);
+          if (!tid) continue;
+          if (!byTicket[tid]) {
+            ids.push(tid);
+            byTicket[tid] = {
+              operacion: showD(fOp, r[fOp]),
+              fechaOp: showD(fFechaOp, r[fFechaOp]),
+              router: showD(fRouter, r[fRouter]),
+              ponLog: showD(fPon, r[fPon]),
+              nameMk: showD(fNameMk, r[fNameMk])
+            };
+          }
+        }
+        console.log('[Odoo NOC Detalle] x_detalle_de_ticket encontró', ids.length, 'tickets para partner', partnerIds);
+        return { ids, byTicket, dTicket };
+      } catch (e) {
+        console.log('[Odoo NOC Detalle] Skip:', e);
+        return { ids: [], byTicket: {}, dTicket: null };
+      }
+    })();
+
+    const [directRes, detailInfo] = await Promise.all([fetchDirect, fetchFromDetail]);
+    if (directRes.error && !detailInfo.ids.length) return { error: directRes.error.message };
+
+    const byId = new Map();
+    for (const t of (directRes.result || [])) byId.set(t.id, t);
+
+    const missingDetailIds = detailInfo.ids.filter(id => !byId.has(id));
+    if (missingDetailIds.length) {
+      const extraRes = await odooCall(config, 'helpdesk.ticket', 'read', [missingDetailIds], { fields });
+      for (const t of (extraRes?.result || [])) byId.set(t.id, t);
+    }
+
+    const show = (f, v) => {
+      if (!f || v === false || v == null) return '';
+      if (Array.isArray(v)) return String(v[1] ?? '').trim();
+      if (meta[f]?.type === 'selection') {
+        return (meta[f].selection || []).find(([k]) => k === v)?.[1] || String(v);
+      }
+      return String(v).trim();
+    };
+
+    const raw = Array.from(byId.values());
+    const mapped = raw.map(t => {
+      const stage = show('stage_id', t.stage_id);
+      const isClosed = /solucionad|finalizad|cerrad|cancel|resuelt|hecho|done|closed/i.test(stage);
+      const created = t.create_date || '';
+      const det = detailInfo.byTicket[t.id] || null;
+      const closedDate = (fFechaAtencion && t[fFechaAtencion]) || (det && det.fechaOp) || t.close_date || t.write_date || created;
+      const addrParts = [show(fAddr, t[fAddr]), show(fDistrict, t[fDistrict])].filter(Boolean);
+      const number = show(fNumber, t[fNumber]) || show('ticket_ref', t.ticket_ref) || `#${t.id}`;
+      const team = show('team_id', t.team_id);
+      const tipoOp = show(fTipoOp, t[fTipoOp]) || (det && det.operacion) || '';
+      const canal = show(fCanal, t[fCanal]);
+      const isNoc = /^noc/i.test(number) || /\bnoc\b|ope\s*incidencias/i.test(team) || /\bnoc\b/i.test(canal) || !!det;
+      return {
+        id: t.id,
+        number,
+        name: t.name || 'Sin título',
+        team,
+        stage,
+        isClosed,
+        isNoc,
+        tipoOp,
+        router: det ? det.router : '',
+        ponLog: det ? det.ponLog : '',
+        nameMk: det ? det.nameMk : '',
+        date: isClosed ? (typeof closedDate === 'string' ? closedDate : '') : (typeof created === 'string' ? created : ''),
+        createDate: created,
+        writeDate: t.write_date || '',
+        assignee: show(fPersonal, t[fPersonal]) || show('user_id', t.user_id),
+        canal: show(fCanal, t[fCanal]),
+        motivo: tipoOp || show(fMotivo, t[fMotivo]) || show('ticket_type_id', t.ticket_type_id),
+        diagnostico: show(fDiag, t[fDiag]),
+        solucion: show(fSolucion, t[fSolucion]),
+        obsAacc: show(fObsAacc, t[fObsAacc]),
+        obsNoc: show(fObsNoc, t[fObsNoc]),
+        address: addrParts.join(' · '),
+        activity: show('activity_summary', t.activity_summary),
+        activityDate: typeof t.activity_date_deadline === 'string' ? t.activity_date_deadline : '',
+        description: show(fObs, t[fObs]) || show('description', t.description)
+      };
+    });
+
+    const byDateDesc = (a, b) => String(b.date || b.writeDate || '').localeCompare(String(a.date || a.writeDate || '')) || (b.id - a.id);
+    const regular = mapped.filter(t => !t.isNoc);
+    const nocAll = mapped.filter(t => t.isNoc);
+
+    // Conteo total de clientes afectados por cada ticket NOC (1 sola consulta read_group)
+    if (nocAll.length && detailInfo.dTicket) {
+      try {
+        const nocIds = nocAll.map(t => t.id);
+        const grp = await odooCall(config, 'x_detalle_de_ticket', 'read_group',
+          [[[detailInfo.dTicket, 'in', nocIds]], [detailInfo.dTicket], [detailInfo.dTicket]], { lazy: false });
+        const countByTicket = {};
+        (grp?.result || []).forEach(g => {
+          const tid = m2oId(g[detailInfo.dTicket]);
+          if (tid) countByTicket[tid] = g.__count || g[`${detailInfo.dTicket}_count`] || 0;
+        });
+        nocAll.forEach(t => { if (countByTicket[t.id]) t.affectedCount = countByTicket[t.id]; });
+      } catch (e) { console.log('[Odoo NOC Affected Count] Skip:', e); }
+    }
+
+    const tickets = {
+      inProgress: regular.filter(t => !t.isClosed).sort(byDateDesc),
+      processed: regular.filter(t => t.isClosed).sort(byDateDesc)
+    };
+    tickets.totalInProgress = tickets.inProgress.length;
+
+    const noc = {
+      inProgress: nocAll.filter(t => !t.isClosed).sort(byDateDesc),
+      processed: nocAll.filter(t => t.isClosed).sort(byDateDesc)
+    };
+    noc.totalInProgress = noc.inProgress.length;
+
+    console.log('[Odoo Tickets/NOC] Partner', targetId, '→ Tickets:', tickets.totalInProgress, '/', tickets.processed.length, '| NOC:', noc.totalInProgress, '/', noc.processed.length);
+    return { ...tickets, noc };
+  } catch (e) {
+    console.error('[Odoo Tickets/NOC] Error:', e);
+    return { error: e.message || 'Error al cargar tickets' };
+  }
+}
+
+async function fetchPartnerTasks(partnerId, commercialPartnerId) {
+  try {
+    const config = await getConfig();
+    if (!config.odooUrl || !config.odooDb) return { error: 'Odoo no configurado' };
+    const auth = await authenticateOdoo(config);
+    if (!auth) return { error: state.lastAuthError || 'No se pudo iniciar sesión en Odoo' };
+
+    const meta = await modelFields(config, 'project.task');
+    if (!meta) return { error: 'Sin acceso a tareas (project.task)' };
+
+    const findField = (re, excludeTypes = []) =>
+      Object.keys(meta).find(f => !excludeTypes.includes(meta[f].type) && re.test(meta[f].string || ''));
+
+    const fPlanned = meta.x_studio_fecha_planificada ? 'x_studio_fecha_planificada'
+      : (findField(/fecha\s*plan\/ejecut/i, ['boolean']) || findField(/fecha\s*plan/i, ['boolean']) || (meta.planned_date_begin ? 'planned_date_begin' : (meta.date_deadline ? 'date_deadline' : null)));
+    const fHorario = findField(/^horario$/i, ['boolean']) || findField(/horario/i, ['boolean']);
+    const fObsPlan = findField(/observ.*planif/i, ['boolean']);
+    const fObsTech = findField(/observaci[oó]n\s*t[eé]cnica/i, ['boolean']);
+    const fObsReprog = findField(/observ.*reprog/i, ['boolean']);
+    const fObsOpe = findField(/observ.*oper/i, ['boolean']);
+    const fTech = meta.x_studio_empleado_id ? 'x_studio_empleado_id' : findField(/t[eé]cnico\s*asignado/i, ['boolean']);
+    const fEncargado = meta.x_encargado_solucion_tec ? 'x_encargado_solucion_tec' : findField(/encargado.*actividad/i, ['boolean']);
+    const fAddr = findField(/nombre\s*direcci/i, ['boolean']) || findField(/direcci[oó]n\s*de\s*entrega/i, ['boolean']);
+    const fDistrict = findField(/^distrito$/i, ['boolean']);
+    const fSubCode = findField(/cod\s*suscri/i, ['boolean']);
+    const fSubOrder = findField(/subs\s*order/i, ['boolean']);
+
+    const fields = [
+      'name', 'project_id', 'stage_id', 'tag_ids', 'partner_id',
+      'date_deadline', 'create_date', 'write_date',
+      fPlanned, fHorario, fObsPlan, fObsTech, fObsReprog, fObsOpe,
+      fTech, fEncargado, fAddr, fDistrict, fSubCode, fSubOrder
+    ].filter((f, idx, arr) => f && meta[f] && arr.indexOf(f) === idx);
+
+    const targetId = commercialPartnerId || partnerId;
+    const domain = targetId && partnerId && targetId !== partnerId
+      ? ['|', ['partner_id', 'child_of', targetId], ['partner_id', '=', partnerId]]
+      : [['partner_id', 'child_of', targetId || partnerId]];
+
+    const data = await odooCall(config, 'project.task', 'search_read', [domain], {
+      fields, limit: 25, order: 'write_date desc, id desc'
+    });
+    if (data.error) return { error: data.error.message };
+
+    const raw = data.result || [];
+    const tagIds = [...new Set(raw.flatMap(t => Array.isArray(t.tag_ids) ? t.tag_ids : []))];
+    const tagMap = {};
+    if (tagIds.length) {
+      const tagRes = await odooCall(config, 'project.tags', 'read', [tagIds], { fields: ['name'] }).catch(() => null);
+      (tagRes?.result || []).forEach(tg => { tagMap[tg.id] = tg.name; });
+    }
+
+    const show = (f, v) => {
+      if (!f || v === false || v == null) return '';
+      if (Array.isArray(v)) return String(v[1] ?? '').trim();
+      if (meta[f]?.type === 'selection') {
+        return (meta[f].selection || []).find(([k]) => k === v)?.[1] || String(v);
+      }
+      return String(v).trim();
+    };
+
+    const tasks = raw.map(t => {
+      const stage = show('stage_id', t.stage_id);
+      const isClosed = /hecho|cancel|cerrad|finaliz|terminad|done|completad/i.test(stage);
+      const dateVal = (fPlanned && t[fPlanned]) || t.date_deadline || t.write_date || t.create_date || '';
+      const addrParts = [show(fAddr, t[fAddr]), show(fDistrict, t[fDistrict])].filter(Boolean);
+      return {
+        id: t.id,
+        name: t.name || 'Sin título',
+        project: show('project_id', t.project_id),
+        stage,
+        isClosed,
+        date: typeof dateVal === 'string' ? dateVal : '',
+        writeDate: t.write_date || '',
+        horario: show(fHorario, t[fHorario]),
+        tags: (Array.isArray(t.tag_ids) ? t.tag_ids : []).map(id => tagMap[id]).filter(Boolean),
+        technician: show(fTech, t[fTech]),
+        encargado: show(fEncargado, t[fEncargado]),
+        address: addrParts.join(' · '),
+        obsPlan: show(fObsPlan, t[fObsPlan]),
+        obsTech: show(fObsTech, t[fObsTech]),
+        obsReprog: show(fObsReprog, t[fObsReprog]),
+        obsOpe: show(fObsOpe, t[fObsOpe]),
+        subCode: show(fSubCode, t[fSubCode]),
+        subOrder: show(fSubOrder, t[fSubOrder])
+      };
+    });
+
+    const byDateDesc = (a, b) => String(b.date || b.writeDate || '').localeCompare(String(a.date || a.writeDate || '')) || (b.id - a.id);
+    const inProgress = tasks.filter(t => !t.isClosed).sort(byDateDesc);
+    const processed = tasks.filter(t => t.isClosed).sort(byDateDesc);
+
+    console.log('[Odoo Tasks] Partner', targetId, '→ en proceso:', inProgress.length, 'procesadas:', processed.length);
+    return { inProgress, processed, totalInProgress: inProgress.length };
+  } catch (e) {
+    console.error('[Odoo Tasks] Error:', e);
+    return { error: e.message || 'Error al cargar tareas' };
+  }
+}
 
 // Abre la suscripción dentro de la app Suscripciones (su acción), no como pedido del módulo Ventas
 async function openSubscription(model, id) {
