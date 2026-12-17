@@ -612,14 +612,35 @@ function positionFloatingInboxChip(chip, anchorEl, chatRect) {
   chip.style.right = `${rightPx}px`;
 }
 
+function findChatHeaderLongIdAnchor(anchorEl) {
+  let header = anchorEl.parentElement;
+  for (let i = 0; header && header !== document.body && i < 4; i++) {
+    const r = header.getBoundingClientRect();
+    if (r.height > 120) break;
+    const candidates = header.querySelectorAll('span, div, p, a, b, strong, label, small, li');
+    for (const el of candidates) {
+      if (el.closest('#ucontact-odoo-inbox-chip, .ucontact-odoo-popup')) continue;
+      if (el.children.length > 2) continue;
+      const txt = (el.textContent || '').trim();
+      if (/^[A-Z]{2}\.\d{8,}$/i.test(txt) || /^\d{12,}$/.test(txt)) {
+        if (isElementVisible(el)) return el;
+      }
+    }
+    header = header.parentElement;
+  }
+  return null;
+}
+
 function ensureInboxChip(anchorEl, chatRect) {
-  const isNarrow = !!(chatRect && chatRect.width < 500);
+  const longIdAnchor = findChatHeaderLongIdAnchor(anchorEl);
+  const targetAnchor = longIdAnchor || anchorEl;
+  const isNarrow = !longIdAnchor && !!(chatRect && chatRect.width < 500);
   const mode = isNarrow ? 'floating' : 'inline';
 
   if (inboxChipEl && inboxChipEl.isConnected && inboxChipEl.dataset.mode === mode) {
-    if (mode === 'inline' && inboxChipEl.previousElementSibling === anchorEl) return inboxChipEl;
+    if (mode === 'inline' && inboxChipEl.previousElementSibling === targetAnchor) return inboxChipEl;
     if (mode === 'floating') {
-      positionFloatingInboxChip(inboxChipEl, anchorEl, chatRect);
+      positionFloatingInboxChip(inboxChipEl, targetAnchor, chatRect);
       return inboxChipEl;
     }
   }
@@ -654,9 +675,9 @@ function ensureInboxChip(anchorEl, chatRect) {
   });
   if (mode === 'floating') {
     document.body.appendChild(chip);
-    positionFloatingInboxChip(chip, anchorEl, chatRect);
+    positionFloatingInboxChip(chip, targetAnchor, chatRect);
   } else {
-    anchorEl.insertAdjacentElement('afterend', chip);
+    targetAnchor.insertAdjacentElement('afterend', chip);
   }
   inboxChipEl = chip;
   renderInboxChipStyle();
